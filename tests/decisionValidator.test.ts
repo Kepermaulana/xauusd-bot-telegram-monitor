@@ -1,0 +1,380 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { DecisionValidator } from '../src/engine/decisionValidator.js';
+import { EconomicCalendarService } from '../src/engine/economicCalendar.js';
+import { MacroContextStore } from '../src/engine/macroContextStore.js';
+import { validateTradeRisk } from '../src/engine/riskEngine.js';
+import { StrategyModeStore } from '../src/engine/strategyModeStore.js';
+import { DxyProvider } from '../src/providers/dxyProvider.js';
+import { Candle, MarketTick, TIMEFRAME_MS } from '../src/providers/IMarketDataProvider.js';
+
+function makeSwingWave(
+  count: number,
+  startPrice: number,
+  trendPerBar: number,
+  tfMs: number,
+  amplitude = 6
+): Candle[] {
+  const base = 1_760_000_000_000;
+  return Array.from({ length: count }, (_, i) => {
+    const wave = Math.sin((i / 10) * Math.PI * 2) * amplitude;
+    const prevWave = Math.sin(((i - 1) / 10) * Math.PI * 2) * amplitude;
+    const open = startPrice + i * trendPerBar + prevWave;
+    const close = startPrice + i * trendPerBar + wave;
+    return {
+      timeMs: base + i * tfMs,
+      open,
+      high: Math.max(open, close) + 1.5,
+      low: Math.min(open, close) - 1.5,
+      close,
+      volume: 500,
+    };
+  });
+}
+
+describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', () => {
+  it('enforces hard rule: RRR < 2.0 MUST be rejected and RRR >= 2.0 passes', () => {
+    const rejectedByRrr = validateTradeRisk({
+      side: 'BUY',
+      bid: 2650.0,
+      ask: 2650.2,
+      spreadPoints: 20,
+      maxSpreadPoints: 45,
+      atr14: 4.0, // buffer = 2.0
+      supportLevel: 2646.0, // SL = 2644.0 -> slDist = 6.2
+      resistanceLevel: 2680.0,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      customTp1Price: 2659.0, // reward 8.8 / 6.2 = 1.42 < 2.0
+    });
+    expect(rejectedByRrr.passed).toBe(false);
+    expect(rejectedByRrr.rejectReason).toMatch(/1:2/);
+
+    const rejectedByOpposingWall = validateTradeRisk({
+      side: 'BUY',
+      bid: 2650.0,
+      ask: 2650.2,
+      spreadPoints: 20,
+      maxSpreadPoints: 45,
+      atr14: 4.0,
+      supportLevel: 2646.0,
+      resistanceLevel: 2657.0,
+      opposingSrPrice: 2657.0, // 6.8 / 6.2 = 1.10 < 2.0
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+    });
+    expect(rejectedByOpposingWall.passed).toBe(false);
+
+    const validPlan = validateTradeRisk({
+      side: 'BUY',
+      bid: 2650.0,
+      ask: 2650.2,
+      spreadPoints: 20,
+      maxSpreadPoints: 45,
+      atr14: 4.0, // buffer = 2.0
+      supportLevel: 2646.0, // SL = 2644.0 -> slDist = 6.2
+      resistanceLevel: 2680.0,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+    });
+    expect(validPlan.passed).toBe(true);
+    expect(validPlan.rrr).toBe(2.0);
+    expect(validPlan.takeProfit1).toBeCloseTo(2650.2 + 6.2 * 2, 2);
+    expect(validPlan.takeProfit2).toBeCloseTo(2650.2 + 6.2 * 3, 2);
+  });
+
+  it('activates NEWS_BLACKOUT within +-30 min of High-Impact USD event and holds signal', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-blackout-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    macroStore.setFedStance('DOVISH');
+
+    const nowMs = 1_760_100_000_000;
+    const calendar = new EconomicCalendarService({
+      injectedEvents: [
+        {
+          id: 'nfp-1',
+          title: 'Non-Farm Employment Change (NFP)',
+          country: 'USD',
+          impact: 'High',
+          timeMs: nowMs + 15 * 60 * 1000, // 15 minutes from now
+          timeWib: '2026-12-03 19:30:00 WIB',
+        },
+      ],
+    });
+
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: calendar,
+      cooldownMinutes: 30,
+    });
+
+    const d1 = makeSwingWave(50, 2400, 3.0, TIMEFRAME_MS.D1, 10);
+    const h4 = makeSwingWave(60, 2550, 1.5, TIMEFRAME_MS.H4, 8);
+    const h1 = makeSwingWave(80, 2610, 0.5, TIMEFRAME_MS.H1, 4);
+    const m15 = makeSwingWave(80, 2630, 0.2, TIMEFRAME_MS.M15, 2);
+
+    const res = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 2650, ask: 2650.2, spreadPoints: 20, timestampMs: nowMs },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+
+    expect(res.validation.isNewsBlackout).toBe(true);
+    expect(res.validation.gate1Calendar.passed).toBe(false);
+    expect(res.emittedSignal).toBeNull();
+    expect(res.blackoutAlertMessage).toMatch(/NEWS BLACKOUT/);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('passes all 3 stages and emits BUY signal when D1/H4 uptrend, Support, Bullish Engulfing, RSI, Fundamental, and RRR >= 1:2 align', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-pass-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    macroStore.setFedStance('DOVISH');
+
+    const nowMs = 1_760_100_000_000;
+    const calendar = new EconomicCalendarService({
+      injectedEvents: [],
+    });
+
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: calendar,
+      cooldownMinutes: 30,
+    });
+
+    const d1 = makeSwingWave(50, 2400, 3.0, TIMEFRAME_MS.D1, 10);
+    const h4 = makeSwingWave(60, 2540, 1.8, TIMEFRAME_MS.H4, 8);
+    // Construct H1 with an explicit pivot low support at 2645.0
+    const h1 = makeSwingWave(80, 2610, 0.5, TIMEFRAME_MS.H1, 4);
+    h1[70] = { timeMs: h1[70].timeMs, open: 2648, high: 2649, low: 2647, close: 2647.5, volume: 400 };
+    h1[71] = { timeMs: h1[71].timeMs, open: 2647.5, high: 2648, low: 2646, close: 2646.5, volume: 400 };
+    h1[72] = { timeMs: h1[72].timeMs, open: 2646.5, high: 2647, low: 2645.0, close: 2646.0, volume: 500 }; // pivot low 2645
+    h1[73] = { timeMs: h1[73].timeMs, open: 2646.0, high: 2649, low: 2646.0, close: 2648.5, volume: 450 };
+    h1[74] = { timeMs: h1[74].timeMs, open: 2648.5, high: 2651, low: 2648.0, close: 2650.0, volume: 450 };
+
+    // M15 with RSI in healthy pullback (35-55) and Bullish Engulfing touching 2645.0 support
+    const m15 = makeSwingWave(80, 2658, -0.15, TIMEFRAME_MS.M15, 1.2);
+    // Index 77 (prev closed): bearish pullback into 2645.5
+    m15[77] = { timeMs: m15[77].timeMs, open: 2648.0, high: 2648.5, low: 2645.2, close: 2645.6, volume: 600 };
+    // Index 78 (latest closed): bullish engulfing touching 2645.0
+    m15[78] = { timeMs: m15[78].timeMs, open: 2645.3, high: 2649.5, low: 2645.0, close: 2649.0, volume: 900 };
+    // Index 79 (forming candle)
+    m15[79] = { timeMs: m15[79].timeMs, open: 2649.0, high: 2649.5, low: 2648.5, close: 2649.1, volume: 100 };
+
+    const tick: MarketTick = {
+      symbol: 'XAUUSD',
+      bid: 2649.0,
+      ask: 2649.2,
+      spreadPoints: 20,
+      timestampMs: nowMs,
+    };
+
+    const res = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick,
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+
+    expect(res.validation.decision).toBe('BUY');
+    expect(res.validation.gate1Calendar.passed).toBe(true);
+    expect(res.validation.gate2TrendAndMacro.passed).toBe(true);
+    expect(res.validation.gate3EntryPoint.passed).toBe(true);
+    expect(res.validation.gate4Risk.passed).toBe(true);
+    expect(res.emittedSignal).not.toBeNull();
+    expect(res.emittedSignal!.rrr).toBeGreaterThanOrEqual(2.0);
+
+    // Deduplication on same closed candle
+    const dup = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick,
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: nowMs + 5000,
+    });
+    expect(dup.emittedSignal).toBeNull();
+    expect(dup.suppressedReason).toMatch(/dedup/);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('handles 3756 -> 3749 sharp drop (D1 UPTREND conflict): STRICT returns WAIT_AND_SEE, BALANCED returns WAIT_RETEST at 3749 and Tier 2 SELL (0.5% risk) at 3754', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-3756-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    const modeStore = new StrategyModeStore(path.join(tmpDir, 'mode.json'));
+    expect(modeStore.getMode()).toBe('balanced');
+    modeStore.setMode('strict');
+    expect(new StrategyModeStore(path.join(tmpDir, 'mode.json')).getMode()).toBe('strict');
+
+    const nowMs = 1_760_200_000_000;
+    const calendar = new EconomicCalendarService({ injectedEvents: [] });
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: calendar,
+      strategyModeStore: modeStore,
+      cooldownMinutes: 30,
+    });
+
+    // D1 still UPTREND (HH/HL)
+    const d1 = makeSwingWave(50, 3550, 3.0, TIMEFRAME_MS.D1, 10);
+
+    // H4 downtrend rejecting 3756 resistance with support below at 3740
+    const h4 = makeSwingWave(60, 3825, -1.25, TIMEFRAME_MS.H4, 6);
+    h4[50] = { timeMs: h4[50].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 500 };
+    h4[51] = { timeMs: h4[51].timeMs, open: 3744.5, high: 3745, low: 3742, close: 3743, volume: 500 };
+    h4[52] = { timeMs: h4[52].timeMs, open: 3743, high: 3744, low: 3740.0, close: 3742.0, volume: 600 }; // pivot low 3740
+    h4[53] = { timeMs: h4[53].timeMs, open: 3742, high: 3748, low: 3742, close: 3747.5, volume: 550 };
+    h4[54] = { timeMs: h4[54].timeMs, open: 3747.5, high: 3752, low: 3747, close: 3751.5, volume: 550 };
+    h4[55] = { timeMs: h4[55].timeMs, open: 3751.5, high: 3754.5, low: 3751, close: 3754, volume: 600 };
+    h4[56] = { timeMs: h4[56].timeMs, open: 3754, high: 3756.0, low: 3753, close: 3754.2, volume: 800 }; // pivot high 3756
+    h4[57] = { timeMs: h4[57].timeMs, open: 3754.2, high: 3754.5, low: 3750, close: 3751, volume: 700 };
+    h4[58] = { timeMs: h4[58].timeMs, open: 3751, high: 3751.5, low: 3748.5, close: 3749, volume: 700 };
+    h4[59] = { timeMs: h4[59].timeMs, open: 3749, high: 3749.5, low: 3748.5, close: 3749, volume: 200 };
+
+    // H1 downtrend with clear support at 3742.0 (so direct entry at 3749 has RRR < 1.5!) and resistance at 3756.0
+    const h1 = makeSwingWave(80, 3810, -0.75, TIMEFRAME_MS.H1, 3);
+    h1[70] = { timeMs: h1[70].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 400 };
+    h1[71] = { timeMs: h1[71].timeMs, open: 3744.5, high: 3745, low: 3743, close: 3743.5, volume: 400 };
+    h1[72] = { timeMs: h1[72].timeMs, open: 3743.5, high: 3744, low: 3742.0, close: 3743.0, volume: 500 }; // pivot low 3742
+    h1[73] = { timeMs: h1[73].timeMs, open: 3743.0, high: 3746, low: 3743, close: 3745.5, volume: 450 };
+    h1[74] = { timeMs: h1[74].timeMs, open: 3745.5, high: 3750, low: 3745, close: 3749.5, volume: 450 };
+    h1[75] = { timeMs: h1[75].timeMs, open: 3749.5, high: 3753, low: 3749, close: 3752.5, volume: 500 };
+    h1[76] = { timeMs: h1[76].timeMs, open: 3752.5, high: 3756.0, low: 3752, close: 3754.0, volume: 700 }; // pivot high 3756
+    h1[77] = { timeMs: h1[77].timeMs, open: 3754.0, high: 3754.5, low: 3750, close: 3751.0, volume: 600 };
+    h1[78] = { timeMs: h1[78].timeMs, open: 3751.0, high: 3751.5, low: 3748.5, close: 3749.0, volume: 600 };
+    h1[79] = { timeMs: h1[79].timeMs, open: 3749.0, high: 3749.5, low: 3748.5, close: 3749.0, volume: 200 };
+
+    // M15 sharp drop 3756 -> 3749 (ATR ~ 2.0, drop = $7.00 >= 1.2 * ATR)
+    const m15 = makeSwingWave(80, 3760, -0.08, TIMEFRAME_MS.M15, 0.9);
+    m15[74] = { timeMs: m15[74].timeMs, open: 3752.0, high: 3753.0, low: 3751.5, close: 3752.8, volume: 500 };
+    m15[75] = { timeMs: m15[75].timeMs, open: 3752.8, high: 3756.0, low: 3752.5, close: 3755.2, volume: 800 };
+    m15[76] = { timeMs: m15[76].timeMs, open: 3755.2, high: 3755.5, low: 3752.0, close: 3752.3, volume: 900 };
+    m15[77] = { timeMs: m15[77].timeMs, open: 3752.3, high: 3752.5, low: 3749.8, close: 3750.2, volume: 900 };
+    m15[78] = { timeMs: m15[78].timeMs, open: 3750.2, high: 3750.5, low: 3748.8, close: 3749.0, volume: 950 };
+    m15[79] = { timeMs: m15[79].timeMs, open: 3749.0, high: 3749.3, low: 3748.8, close: 3749.0, volume: 100 };
+
+    const tickAtBottom: MarketTick = {
+      symbol: 'XAUUSD',
+      bid: 3749.0,
+      ask: 3749.2,
+      spreadPoints: 20,
+      timestampMs: nowMs,
+    };
+
+    // 1. STRICT mode -> WAIT & SEE with explicit D1 vs H4 conflict
+    const strictRes = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: tickAtBottom,
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+    expect(strictRes.strategyMode).toBe('strict');
+    expect(strictRes.decision).toBe('WAIT_AND_SEE');
+    expect(strictRes.gate2TrendAndMacro.detail).toMatch(/D1.*UPTREND.*H4.*DOWNTREND/);
+    expect(strictRes.signal).toBeNull();
+
+    // 2. BALANCED mode at 3749 (overextended / RRR < 1.5) -> WAIT_RETEST with 3752-3755 zone
+    modeStore.setMode('balanced');
+    const retestRes = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: tickAtBottom,
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+    expect(retestRes.strategyMode).toBe('balanced');
+    expect(retestRes.decision).toBe('WAIT_RETEST');
+    expect(retestRes.retestPlan).not.toBeNull();
+    expect(retestRes.retestPlan!.side).toBe('SELL');
+    expect(retestRes.retestPlan!.zoneLow).toBeGreaterThanOrEqual(3751.0);
+    expect(retestRes.retestPlan!.zoneHigh).toBeLessThanOrEqual(3755.5);
+    expect(retestRes.signal).toBeNull();
+
+    // 3. BALANCED mode when price pulls back into 3754 with bearish rejection candle -> Tier 2 SELL (0.5% risk)
+    const m15Retest = [...m15];
+    m15Retest[77] = { timeMs: m15[77].timeMs, open: 3750.2, high: 3750.5, low: 3748.8, close: 3749.0, volume: 900 };
+    m15Retest[78] = { timeMs: m15[78].timeMs, open: 3749.0, high: 3754.2, low: 3749.0, close: 3754.0, volume: 600 }; // pullback
+    m15Retest[79] = { timeMs: m15[79].timeMs, open: 3754.0, high: 3754.8, low: 3753.6, close: 3753.8, volume: 700 };
+    // Make last closed candle a Bearish Engulfing at 3754
+    m15Retest[77] = { timeMs: m15[77].timeMs, open: 3751.5, high: 3754.4, low: 3751.0, close: 3754.2, volume: 600 };
+    m15Retest[78] = { timeMs: m15[78].timeMs, open: 3754.3, high: 3754.6, low: 3751.2, close: 3751.4, volume: 850 };
+    m15Retest[79] = { timeMs: m15[79].timeMs, open: 3754.0, high: 3754.3, low: 3753.8, close: 3754.0, volume: 120 };
+
+    const tickAtRetest: MarketTick = {
+      symbol: 'XAUUSD',
+      bid: 3754.0,
+      ask: 3754.2,
+      spreadPoints: 20,
+      timestampMs: nowMs + 60_000,
+    };
+
+    const sellCheck = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: tickAtRetest,
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15Retest,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: nowMs + 60_000,
+    });
+
+    expect(sellCheck.validation.decision).toBe('SELL');
+    expect(sellCheck.validation.tier).toBe('TIER_2_INTRADAY');
+    expect(sellCheck.validation.isCounterTrendD1).toBe(true);
+    expect(sellCheck.validation.effectiveRiskPercent).toBe(0.5);
+    expect(sellCheck.validation.confluenceScore.total).toBeGreaterThanOrEqual(60);
+    expect(sellCheck.emittedSignal).not.toBeNull();
+    expect(sellCheck.emittedSignal!.rrr).toBeGreaterThanOrEqual(1.5);
+    expect(sellCheck.emittedSignal!.reasons.join(' ')).toMatch(/TIER 2: INTRADAY MOMENTUM/);
+    expect(sellCheck.emittedSignal!.reasons.join(' ')).toMatch(/COUNTER-TREND D1/);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});

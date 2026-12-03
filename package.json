@@ -1,0 +1,43 @@
+{
+  "name": "xauusd-telegram-monitor",
+  "version": "1.0.0",
+  "description": "Read-Only Telegram Trading Monitor & Signal Bot for MT5 XAU/USD with v2 extensible execution boundary",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "verify:fbs": "tsx src/scripts/verifyFbsConnection.ts",
+    "pm2:start": "PM2_HOME=$HOME/.pm2-trade pm2 start ecosystem.config.js && PM2_HOME=$HOME/.pm2-trade pm2 save",
+    "pm2:stop": "PM2_HOME=$HOME/.pm2-trade pm2 stop xauusd-telegram-monitor",
+    "pm2:restart": "PM2_HOME=$HOME/.pm2-trade pm2 restart xauusd-telegram-monitor",
+    "pm2:status": "PM2_HOME=$HOME/.pm2-trade pm2 list",
+    "pm2:logs": "PM2_HOME=$HOME/.pm2-trade pm2 logs xauusd-telegram-monitor",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "xauusd",
+    "mt5",
+    "telegram-bot",
+    "trading-monitor",
+    "grammy",
+    "read-only"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "metaapi.cloud-sdk": "^29.1.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}

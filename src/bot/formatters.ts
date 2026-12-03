@@ -1,0 +1,587 @@
+import { PriceAlert, TriggeredAlert } from '../engine/AlertManager.js';
+import { DecisionValidationResult } from '../engine/decisionValidator.js';
+import { CalendarCheckResult } from '../engine/economicCalendar.js';
+import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
+import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
+import { LiveAdvisory, MarketOverview } from '../engine/SignalEngine.js';
+import { StrategyMode } from '../engine/strategyModeStore.js';
+import { TradeSignal } from '../engine/TradeSignal.js';
+import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
+import { AccountSnapshot, roundPrice } from '../providers/IMarketDataProvider.js';
+import { formatWibTimestamp } from '../utils/time.js';
+
+export function escapeHtml(text: string): string {
+  return text
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
+}
+
+export function formatFeedBadgeLine(
+  feed?: FeedHealthSnapshot,
+  tickTimestampMs?: number,
+  nowMs: number = Date.now()
+): string {
+  if (!feed) {
+    return '';
+  }
+
+  const effectiveTs = tickTimestampMs ?? feed.lastTickAtMs ?? nowMs;
+  const ageSec = Math.max(0, Math.floor((nowMs - effectiveTs) / 1000));
+  const wibFull = formatWibTimestamp(effectiveTs);
+  const wibTime = wibFull.split(' ')[1] ?? wibFull;
+
+  const prefix =
+    feed.source === 'MOCK'
+      ? `⚠️ <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b>`
+      : `📡 Sumber: <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b>`;
+
+  const statusSuffix =
+    feed.status === 'STALE_DISCONNECTED'
+      ? ' | ❌ <b>STALE</b>'
+      : feed.status === 'MARKET_CLOSED'
+        ? ' | ⏸️ <b>MARKET LIBUR</b>'
+        : '';
+
+  return `${prefix} | Simbol: <code>${escapeHtml(feed.symbol)}</code> | Update: ${escapeHtml(wibTime)} WIB (${ageSec} detik lalu)${statusSuffix}`;
+}
+
+export function formatStartMessage(
+  providerName: string,
+  signalEnabled: boolean,
+  feed?: FeedHealthSnapshot
+): string {
+  const statusSignal = signalEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF';
+  const sourceBanner = feed
+    ? feed.source === 'MOCK'
+      ? '⚠️ <b>MODE SIMULASI (MOCK)</b>'
+      : `📡 <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b>`
+    : `<code>${escapeHtml(providerName)}</code>`;
+
+  return [
+    '<b>🤖 XAU/USD Trading Monitor &amp; Signal Bot</b>',
+    '<code>[MODE: READ-ONLY ADVISORY v1]</code>',
+    '',
+    `• Sumber Harga: ${sourceBanner}`,
+    `• Simbol Aktif: <code>${escapeHtml(feed?.symbol ?? 'XAUUSD')}</code>`,
+    `• Auto Signal M15: ${statusSignal}`,
+    '',
+    '<b>Perintah Tersedia:</b>',
+    '• /analisa — Analisa 2-Tier + Rapor 4 Syarat &amp; Skor Confluence',
+    '• /mode [strict|balanced] — Ganti mode strategi (Strict / Balanced)',
+    '• /feed — Cek status koneksi live akun Real FBS, latency &amp; kontrak',
+    '• /live on | off — Pantauan harga &amp; saran real-time otomatis',
+    '• /news — Jadwal berita High-Impact USD hari ini (WIB)',
+    '• /macro — Lihat/ubah bias The Fed &amp; Safe Haven',
+    '• /price atau /xau — Harga live, Spread, Trend H4/H1, RSI, ATR &amp; Bias',
+    '• /chart [M15|H1|H4] — Gambar candlestick + EMA 50/200 &amp; S/R',
+    '• /setalert &lt;harga&gt; — Pasang alert harga (contoh: <code>/setalert 2650</code>)',
+    '• /alerts — Lihat daftar alert aktif',
+    '• /delalert &lt;id&gt; — Hapus alert berdasarkan ID',
+    '• /risk &lt;modal_usd&gt; [risk%] — Kalkulator lot XAU/USD berbasis spec broker',
+    '• /signal on | off | test — Kontrol notifikasi sinyal otomatis',
+  ].join('\n');
+}
+
+export function formatPriceMessage(
+  overview: MarketOverview,
+  feed?: FeedHealthSnapshot,
+  tickTimestampMs?: number
+): string {
+  const dailyStr =
+    overview.dailyChangePercent !== undefined
+      ? `${overview.dailyChangePercent >= 0 ? '+' : ''}${overview.dailyChangePercent.toFixed(2)}%`
+      : 'N/A';
+
+  const biasEmoji =
+    overview.bias === 'BULLISH BIAS'
+      ? '🟢'
+      : overview.bias === 'BEARISH BIAS'
+        ? '🔴'
+        : '🟡';
+
+  const badge = formatFeedBadgeLine(feed, tickTimestampMs);
+
+  return [
+    `<b>📊 LIVE MARKET — XAU/USD (${escapeHtml(overview.symbol)})</b>`,
+    ...(badge ? [badge] : []),
+    '',
+    `• Bid / Ask: <b>${overview.bid.toFixed(2)}</b> / <b>${overview.ask.toFixed(2)}</b>`,
+    `• Spread: <b>${overview.spreadPoints} pts</b>`,
+    `• Perubahan Hari Ini: <b>${dailyStr}</b>`,
+    '',
+    `• Trend H4: <b>${overview.h4Trend}</b> (EMA 50 vs 200)`,
+    `• Trend H1: <b>${overview.h1Trend}</b> (EMA 50 vs 200)`,
+    `• RSI(14) M15: <b>${overview.m15Rsi14.toFixed(1)}</b>`,
+    `• ATR(14) M15: <b>$${overview.m15Atr14.toFixed(2)}</b>`,
+    `• EMA 50 / 200 M15: <code>${overview.m15Ema50.toFixed(2)}</code> / <code>${overview.m15Ema200.toFixed(2)}</code>`,
+    `• Support / Resistance: <code>${overview.nearestSupport ?? 'N/A'}</code> / <code>${overview.nearestResistance ?? 'N/A'}</code>`,
+    '',
+    `${biasEmoji} <b>Bias Singkat: ${overview.bias}</b>`,
+    `🕒 ${escapeHtml(overview.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatLiveMonitorMessage(
+  advisory: LiveAdvisory,
+  updateEverySec: number,
+  feed?: FeedHealthSnapshot,
+  tickTimestampMs?: number
+): string {
+  const { overview, action, headline, reasons, plan } = advisory;
+  const dailyStr =
+    overview.dailyChangePercent !== undefined
+      ? `${overview.dailyChangePercent >= 0 ? '+' : ''}${overview.dailyChangePercent.toFixed(2)}%`
+      : 'N/A';
+
+  const actionBadge =
+    action === 'BUY'
+      ? '🟢 <b>SARAN: BISA BUY</b>'
+      : action === 'SELL'
+        ? '🔴 <b>SARAN: BISA SELL</b>'
+        : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
+
+  const badge = formatFeedBadgeLine(feed, tickTimestampMs);
+
+  const lines = [
+    `<b>📡 LIVE MONITOR REAL-TIME — XAU/USD (${escapeHtml(overview.symbol)})</b>`,
+    `<code>[AUTO-UPDATE SETIAP ${updateEverySec} DETIK • READ-ONLY]</code>`,
+    ...(badge ? [badge] : []),
+    '',
+    `💵 Bid / Ask: <b>${overview.bid.toFixed(2)}</b> / <b>${overview.ask.toFixed(2)}</b>`,
+    `📏 Spread: <b>${overview.spreadPoints} pts</b>  |  Harian: <b>${dailyStr}</b>`,
+    `📈 Trend H4 / H1: <b>${overview.h4Trend}</b> / <b>${overview.h1Trend}</b>`,
+    `📊 RSI(14): <b>${overview.m15Rsi14.toFixed(1)}</b>  |  ATR(14): <b>$${overview.m15Atr14.toFixed(2)}</b>`,
+    `🧱 S / R M15: <code>${overview.nearestSupport ?? 'N/A'}</code> / <code>${overview.nearestResistance ?? 'N/A'}</code>`,
+    '',
+    actionBadge,
+    `📌 ${escapeHtml(headline)}`,
+    ...reasons.map((r) => `  • ${escapeHtml(r)}`),
+  ];
+
+  if (plan) {
+    lines.push(
+      '',
+      '<b>🎯 Referensi Level Saat Ini:</b>',
+      `  • Entry: <code>${plan.entry.toFixed(2)}</code> | SL: <code>${plan.stopLoss.toFixed(2)}</code> (${plan.slPoints} pts)`,
+      `  • TP1: <code>${plan.takeProfit1.toFixed(2)}</code> | TP2: <code>${plan.takeProfit2.toFixed(2)}</code>`,
+      `  • Lot Saran: <code>${plan.recommendedLot.toFixed(2)} lot</code> (RRR 1:${plan.rrr.toFixed(1)})`
+    );
+  }
+
+  lines.push('', `🕒 Update terakhir: ${escapeHtml(overview.timestampWib)}`);
+  return lines.join('\n');
+}
+
+export function formatSignalMessage(
+  signal: TradeSignal,
+  pointSize: number,
+  feed?: FeedHealthSnapshot
+): string {
+  const header =
+    signal.side === 'BUY'
+      ? '🟢 <b>REKOMENDASI BUY — XAU/USD</b>'
+      : '🔴 <b>REKOMENDASI SELL — XAU/USD</b>';
+
+  const slDiff = Math.abs(signal.entry - signal.stopLoss);
+  const slPoints = pointSize > 0 ? Math.round(slDiff / pointSize) : 0;
+  const tp1Diff = Math.abs(signal.takeProfit1 - signal.entry);
+  const tp2Diff = Math.abs(signal.takeProfit2 - signal.entry);
+
+  const reasonLines = signal.reasons.map((r) => `  • ${escapeHtml(r)}`).join('\n');
+  const badge = formatFeedBadgeLine(feed);
+
+  return [
+    header,
+    `<code>[MODE: READ-ONLY ADVISORY]</code>`,
+    ...(badge ? [badge] : []),
+    '',
+    `• Timeframe: <b>${signal.timeframe}</b> (Closed Candle Confluence)`,
+    `• Entry: <b>${signal.entry.toFixed(2)}</b>`,
+    `• Stop Loss (SL): <b>${signal.stopLoss.toFixed(2)}</b> (-$${roundPrice(slDiff, 2).toFixed(2)} / ${slPoints} pts)`,
+    `• Take Profit 1 (TP1): <b>${signal.takeProfit1.toFixed(2)}</b> (+$${roundPrice(tp1Diff, 2).toFixed(2)})`,
+    `• Take Profit 2 (TP2): <b>${signal.takeProfit2.toFixed(2)}</b> (+$${roundPrice(tp2Diff, 2).toFixed(2)})`,
+    `• RRR: <b>1 : ${signal.rrr.toFixed(1)}</b> (TP2 1:2.5)`,
+    `• Rekomendasi Lot: <b>${signal.recommendedLot.toFixed(2)} lot</b>`,
+    `• Spread Saat Ini: <b>${signal.spread} pts</b>`,
+    '',
+    '<b>Alasan Teknikal:</b>',
+    reasonLines,
+    '',
+    `🕒 ${escapeHtml(signal.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatTriggeredAlertMessage(item: TriggeredAlert): string {
+  const dirLabel = item.alert.direction === 'ABOVE' ? 'naik menyentuh' : 'turun menyentuh';
+  return [
+    '🔔 <b>PRICE ALERT TERPICU — XAU/USD</b>',
+    '',
+    `• Alert ID: <code>#${item.alert.id}</code>`,
+    `• Target Harga: <b>${item.alert.targetPrice.toFixed(2)}</b>`,
+    `• Kondisi: Harga ${dirLabel} level target`,
+    `• Harga Saat Ini: <b>${item.triggeredPrice.toFixed(2)}</b>`,
+    '',
+    `🕒 ${escapeHtml(item.triggeredAtWib)}`,
+  ].join('\n');
+}
+
+export function formatAlertsList(alerts: PriceAlert[]): string {
+  if (alerts.length === 0) {
+    return '🔔 Belum ada price alert aktif.\nGunakan <code>/setalert 2650</code> untuk menambah alert.';
+  }
+
+  const rows = alerts.map(
+    (a) =>
+      `• <b>#${a.id}</b> — Target <code>${a.targetPrice.toFixed(2)}</code> (${a.direction}) | ${escapeHtml(a.createdAtWib)}`
+  );
+
+  return ['<b>🔔 Daftar Price Alert Aktif</b>', '', ...rows, '', 'Hapus: <code>/delalert &lt;id&gt;</code>'].join('\n');
+}
+
+export function formatRiskMessage(
+  equityUsd: number,
+  riskPercent: number,
+  atr: number,
+  pointSize: number,
+  calc: LotCalculationResult,
+  contractSize: number = XAUUSD_CONTRACT_SIZE_OZ,
+  symbol = 'XAUUSD'
+): string {
+  const slPoints = pointSize > 0 ? Math.round(calc.slDistancePrice / pointSize) : 0;
+  return [
+    `<b>🧮 KALKULATOR RISIKO LOT — ${escapeHtml(symbol)}</b>`,
+    '',
+    `• Modal: <b>$${equityUsd.toFixed(2)}</b>`,
+    `• Risiko: <b>${riskPercent.toFixed(2)}%</b> ($${calc.riskUsd.toFixed(2)})`,
+    `• ATR(14) M15 Saat Ini: <b>$${atr.toFixed(2)}</b>`,
+    `• Jarak SL (1.5x ATR): <b>$${calc.slDistancePrice.toFixed(2)}</b> (${slPoints} pts)`,
+    `• Contract Size: <b>${contractSize} oz / 1.00 lot</b>`,
+    '',
+    `✅ <b>Rekomendasi Lot: ${calc.recommendedLot.toFixed(2)} lot</b>`,
+  ].join('\n');
+}
+
+function formatDiagnostic4GatesLines(
+  result: DecisionValidationResult,
+  pointSize: number,
+  maxSpreadPoints: number
+): string[] {
+  const icon = (ok: boolean) => (ok ? '✅' : '❌');
+
+  // 1. Kalender Ekonomi (with event name & remaining minutes)
+  let calDetail = 'Aman (tidak ada berita High-Impact USD ±30 menit)';
+  if (result.calendar.isBlackout && result.calendar.activeBlackoutEvents.length > 0) {
+    const ev = result.calendar.activeBlackoutEvents[0];
+    const diffMin = Math.round((ev.timeMs - Date.now()) / 60_000);
+    const minStr = diffMin >= 0 ? `dalam ${diffMin} menit` : `${Math.abs(diffMin)} menit lalu`;
+    calDetail = `Blackout (${ev.title}, ${minStr})`;
+  } else if (result.calendar.todaysHighImpactUsdEvents.length > 0) {
+    const nextEv = result.calendar.todaysHighImpactUsdEvents.find((e) => e.timeMs >= Date.now());
+    if (nextEv) {
+      const diffMin = Math.max(0, Math.round((nextEv.timeMs - Date.now()) / 60_000));
+      calDetail = `Aman (berikutnya: ${nextEv.title} dalam ${diffMin} menit)`;
+    } else {
+      calDetail = `Aman (${result.calendar.todaysHighImpactUsdEvents.length} berita hari ini sudah lewat)`;
+    }
+  }
+
+  // 2. Tren & Fundamental
+  const fScoreStr =
+    result.fundamental.score >= 0
+      ? `+${result.fundamental.score}`
+      : `${result.fundamental.score}`;
+  const trendFundLine = `D1: ${result.technical.d1Structure.trend} | H4: ${result.technical.h4Structure.trend} | H1: ${result.technical.h1Structure.trend} | Fundamental Score: ${fScoreStr}/3`;
+
+  // 3. Konfirmasi M15/H1 (Distance S/R, Candle Pattern, RSI, Impulse/BoS)
+  const ptsUnit = pointSize > 0 ? pointSize : 0.01;
+  const supDist =
+    result.technical.distanceToSupportUsd !== null
+      ? `${result.technical.sr.nearestSupport?.toFixed(2)} (jarak $${result.technical.distanceToSupportUsd.toFixed(2)} / ${Math.round(Math.abs(result.technical.distanceToSupportUsd) / ptsUnit)} pts)`
+      : 'N/A';
+  const resDist =
+    result.technical.distanceToResistanceUsd !== null
+      ? `${result.technical.sr.nearestResistance?.toFixed(2)} (jarak $${result.technical.distanceToResistanceUsd.toFixed(2)} / ${Math.round(Math.abs(result.technical.distanceToResistanceUsd) / ptsUnit)} pts)`
+      : 'N/A';
+  const candleDesc =
+    result.technical.bearishPattern ?? result.technical.bullishPattern ?? 'Tidak ada';
+  const impulseOrBos = result.technical.impulse.isSharpRejection
+    ? result.technical.impulse.detail
+    : result.technical.m15Bos.direction
+      ? result.technical.m15Bos.detail
+      : 'Normal';
+
+  // 4. Risk & Spread
+  const rrrStr = result.risk ? `1:${result.risk.rrr.toFixed(2)}` : 'N/A';
+  const minRrrLabel = result.strategyMode === 'strict' ? 'Min 1:2.0' : 'Min 1:2.0 / 1:1.5';
+
+  return [
+    '<b>📋 Rapor Diagnostik 4 Syarat:</b>',
+    `${icon(result.gate1Calendar.passed)} <b>1. Kalender Ekonomi:</b> ${escapeHtml(calDetail)}`,
+    `${icon(result.gate2TrendAndMacro.passed)} <b>2. Tren &amp; Fundamental:</b> ${escapeHtml(trendFundLine)}`,
+    `   └ <i>${escapeHtml(result.gate2TrendAndMacro.detail)}</i>`,
+    `${icon(result.gate3EntryPoint.passed)} <b>3. Konfirmasi M15/H1:</b>`,
+    `   • Support: <code>${escapeHtml(supDist)}</code>`,
+    `   • Resistance: <code>${escapeHtml(resDist)}</code>`,
+    `   • Pola Candle: <b>${escapeHtml(candleDesc)}</b> | RSI(14): <b>${result.technical.m15Rsi14.toFixed(1)}</b>`,
+    `   • Impulse / BoS: ${escapeHtml(impulseOrBos)}`,
+    `${icon(result.gate4Risk.passed)} <b>4. Risk &amp; Spread:</b> Spread <b>${result.tick.spreadPoints} pts</b> (Max ${maxSpreadPoints}) | Estimasi RRR: <b>${rrrStr}</b> (${minRrrLabel})`,
+  ];
+}
+
+export function formatModeMessage(mode: StrategyMode, updatedAtWib: string): string {
+  const modeBadge =
+    mode === 'balanced'
+      ? '⚖️ <b>BALANCED (Tier 1 Swing + Tier 2 Intraday Momentum + Wait Retest)</b>'
+      : '🔒 <b>STRICT (Hanya Tier 1 Swing — D1 &amp; H4 Wajib Searah, Min RRR 1:2)</b>';
+
+  return [
+    '<b>⚙️ MODE STRATEGI DECISION ENGINE</b>',
+    '',
+    `• Mode Aktif: ${modeBadge}`,
+    '',
+    '<b>Ringkasan Mode:</b>',
+    '• <code>/mode balanced</code> — Aktifkan Tier 1 (1% risk, RRR 1:2), Tier 2 Intraday Momentum (0.5% risk, RRR 1:1.5), &amp; deteksi area Retest 38.2%–61.8%.',
+    '• <code>/mode strict</code> — Konservatif penuh; hanya sinyal Tier 1 jika D1 &amp; H4 searah dan RRR &gt;= 1:2.',
+    '',
+    `🕒 Diperbarui: ${escapeHtml(updatedAtWib)}`,
+  ].join('\n');
+}
+
+export function format3StageSignalNotification(
+  result: DecisionValidationResult,
+  pointSize: number,
+  feed?: FeedHealthSnapshot,
+  maxSpreadPoints = 45
+): string {
+  const side = result.decision === 'SELL' ? 'SELL' : 'BUY';
+  const verdictEmoji =
+    result.decisionLabel === 'STRONG BUY'
+      ? '🟢'
+      : result.decisionLabel === 'MODERATE BUY'
+        ? '🟡'
+        : result.decisionLabel === 'STRONG SELL'
+          ? '🔴'
+          : '🟠';
+  const header = `${verdictEmoji} <b>${result.decisionLabel} — XAU/USD</b>`;
+
+  const risk = result.risk;
+  const entry = risk?.entry ?? (side === 'BUY' ? result.tick.ask : result.tick.bid);
+  const stopLoss = risk?.stopLoss ?? entry;
+  const tp1 = risk?.takeProfit1 ?? entry;
+  const tp2 = risk?.takeProfit2 ?? entry;
+  const slDiff = roundPrice(Math.abs(entry - stopLoss), 2);
+  const slPoints = pointSize > 0 ? Math.round(slDiff / pointSize) : risk?.slPoints ?? 0;
+  const tp1Diff = roundPrice(Math.abs(tp1 - entry), 2);
+  const tp2Diff = roundPrice(Math.abs(tp2 - entry), 2);
+  const lot = risk?.recommendedLot ?? 0.01;
+  const rrr = risk?.rrr ?? 2.0;
+
+  const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
+  const tierLines: string[] = [];
+  if (result.tier === 'TIER_2_INTRADAY') {
+    tierLines.push(`⚡ <b>TIER 2: INTRADAY MOMENTUM (RISK ${result.effectiveRiskPercent}%)</b>`);
+    if (result.isCounterTrendD1) {
+      tierLines.push(
+        `⚠️ <b>COUNTER-TREND D1</b> (D1 masih ${escapeHtml(result.technical.d1Structure.trend)})`
+      );
+    }
+  } else {
+    tierLines.push(`🏆 <b>TIER 1: SWING CONFLUENCE (RISK ${result.effectiveRiskPercent}%)</b>`);
+  }
+
+  return [
+    header,
+    `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
+    ...(badge ? [badge] : []),
+    ...tierLines,
+    `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
+    '',
+    '<b>Rencana Eksekusi Manual:</b>',
+    `• Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
+    `• Entry: <b>${entry.toFixed(2)}</b>`,
+    `• Stop Loss (SL): <b>${stopLoss.toFixed(2)}</b> (-$${slDiff.toFixed(2)} / ${slPoints} pts)`,
+    `• Take Profit 1 (1:${rrr.toFixed(1)}): <b>${tp1.toFixed(2)}</b> (+$${tp1Diff.toFixed(2)})`,
+    `• Take Profit 2 (1:3.0): <b>${tp2.toFixed(2)}</b> (+$${tp2Diff.toFixed(2)})`,
+    `• Rekomendasi Lot (${result.effectiveRiskPercent}% Risk, ${risk?.contractSize ?? 100} oz): <b>${lot.toFixed(2)} lot</b>`,
+    '',
+    ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
+    '',
+    `🕒 ${escapeHtml(result.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatAnalisaMessage(
+  result: DecisionValidationResult,
+  pointSize: number,
+  feed?: FeedHealthSnapshot,
+  maxSpreadPoints = 45
+): string {
+  if ((result.decision === 'BUY' || result.decision === 'SELL') && result.signal) {
+    return format3StageSignalNotification(result, pointSize, feed, maxSpreadPoints);
+  }
+
+  const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
+
+  if (result.decision === 'WAIT_RETEST' && result.retestPlan) {
+    const rp = result.retestPlan;
+    return [
+      `⏳ <b>WAIT RETEST (${rp.side} ON PULLBACK)</b>`,
+      `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
+      ...(badge ? [badge] : []),
+      `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
+      '',
+      `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
+      '',
+      '<b>🎯 Rekomendasi Zona Retest (Anti-Chasing):</b>',
+      `• Zona Entry Ideal (38.2%–61.8%): <b>${rp.zoneLow.toFixed(2)} – ${rp.zoneHigh.toFixed(2)}</b> (Ideal: <code>${rp.idealEntry.toFixed(2)}</code>)`,
+      `• Proyeksi SL: <code>${rp.stopLoss.toFixed(2)}</code> | TP1 (1:${rp.projectedRrr.toFixed(1)}): <code>${rp.takeProfit1.toFixed(2)}</code> | TP2 (1:3): <code>${rp.takeProfit2.toFixed(2)}</code>`,
+      `• Lot Saran (${rp.riskPercent}% Risk): <code>${rp.recommendedLot.toFixed(2)} lot</code>`,
+      `⚠️ <i>${escapeHtml(rp.reason)}</i>`,
+      '',
+      ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
+      '',
+      `🕒 ${escapeHtml(result.timestampWib)}`,
+    ].join('\n');
+  }
+
+  return [
+    '⚪ <b>WAIT &amp; SEE (BELUM VALID ENTRY)</b>',
+    `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
+    ...(badge ? [badge] : []),
+    `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
+    '',
+    `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
+    '',
+    ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
+    '',
+    `🕒 ${escapeHtml(result.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatNewsMessage(calendar: CalendarCheckResult, nowWib: string): string {
+  const statusBadge = calendar.isBlackout
+    ? '🔴 <b>STATUS: NEWS_BLACKOUT (±30 Menit Berita High-Impact USD)</b>'
+    : '🟢 <b>STATUS: AMAN (Tidak ada berita High-Impact USD ±30 menit)</b>';
+
+  const eventsList =
+    calendar.todaysHighImpactUsdEvents.length === 0
+      ? ['• Tidak ada jadwal berita High-Impact USD hari ini (atau kalender sedang mode fallback).']
+      : calendar.todaysHighImpactUsdEvents.map(
+          (ev) =>
+            `• <b>${escapeHtml(ev.timeWib)}</b> — ${escapeHtml(ev.title)}${ev.forecast ? ` (Est: ${escapeHtml(ev.forecast)})` : ''}`
+        );
+
+  return [
+    '<b>📅 KALENDER EKONOMI HIGH-IMPACT USD (WIB)</b>',
+    '',
+    statusBadge,
+    `• Sumber Data: <code>${escapeHtml(calendar.source)}</code>`,
+    '',
+    '<b>Jadwal Hari Ini:</b>',
+    ...eventsList,
+    '',
+    `🕒 Dicek pada: ${escapeHtml(nowWib)}`,
+  ].join('\n');
+}
+
+export function formatMacroMessage(fundamental: FundamentalAnalysisResult): string {
+  const scoreStr =
+    fundamental.score >= 0 ? `+${fundamental.score}` : `${fundamental.score}`;
+
+  return [
+    '<b>🌍 KONTEKS FUNDAMENTAL &amp; MAKRO XAU/USD</b>',
+    '',
+    `• DXY (USD Index): <b>${fundamental.dxy.trend}</b> (${fundamental.dxy.price ?? 'N/A'}, src: <code>${fundamental.dxy.source}</code>)`,
+    `• Kebijakan The Fed: <b>${fundamental.macro.fedStance}</b>`,
+    `• Risiko Safe Haven: <b>${fundamental.macro.safeHavenRisk}</b>`,
+    `• Skor Fundamental Total: <b>${scoreStr} / 3 (${fundamental.bias})</b>`,
+    '',
+    '<b>Rincian Skor:</b>',
+    ...fundamental.reasons.map((r) => `• ${escapeHtml(r)}`),
+    '',
+    '<b>Ubah Bias Makro Kapan Saja:</b>',
+    '• <code>/macro fed hawkish|neutral|dovish</code>',
+    '• <code>/macro risk normal|elevated</code>',
+    '',
+    `🕒 Terakhir diubah: ${escapeHtml(fundamental.macro.updatedAtWib)}`,
+  ].join('\n');
+}
+
+export function formatFeedStatusMessage(
+  feed: FeedHealthSnapshot,
+  account?: AccountSnapshot
+): string {
+  const statusBadge =
+    feed.status === 'HEALTHY'
+      ? '🟢 <b>HEALTHY (Live Mengalir)</b>'
+      : feed.status === 'MARKET_CLOSED'
+        ? '⏸️ <b>PASAR LIBUR AKHIR PEKAN</b>'
+        : feed.status === 'INITIALIZING'
+          ? '🟡 <b>MENUNGGU TICK PERTAMA</b>'
+          : '🔴 <b>STALE / TERPUTUS</b>';
+
+  const ageLabel =
+    feed.ageSeconds !== null ? `${feed.ageSeconds} detik lalu` : 'Belum ada tick';
+  const latencyLabel =
+    feed.lastLatencyMs !== null ? `${feed.lastLatencyMs} ms` : 'N/A';
+
+  const lines = [
+    '<b>🔌 STATUS KONEKSI FEED &amp; AKUN MT5</b>',
+    '<code>[MODE: READ-ONLY (Investor Password Only)]</code>',
+    '',
+    `• Status Feed: ${statusBadge}`,
+    `• Sumber Aktif: <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b> (<code>${escapeHtml(feed.providerName)}</code>)`,
+    `• Simbol Terdeteksi: <code>${escapeHtml(feed.symbol)}</code>`,
+    `• Contract Size / Min Lot: <b>${feed.contractSize} oz</b> / <b>${feed.minVolume} lot</b>`,
+    `• Umur Tick Terakhir: <b>${escapeHtml(ageLabel)}</b>`,
+    `• Latency Fetch: <b>${escapeHtml(latencyLabel)}</b>`,
+    `• Status Market XAU/USD: <b>${feed.marketClosed ? 'TUTUP (Akhir Pekan)' : 'BUKA'}</b>`,
+    `• Auto-Signal Guard: <b>${feed.signalBlocked ? 'DIBLOKIR' : 'AKTIF'}</b>${feed.blockReason ? ` (${escapeHtml(feed.blockReason)})` : ''}`,
+  ];
+
+  if (account) {
+    lines.push(
+      '',
+      '<b>Info Akun Broker (Read-Only):</b>',
+      `• Server / Broker: <code>${escapeHtml(account.server ?? 'N/A')}</code> (${escapeHtml(account.broker ?? 'N/A')})`,
+      `• Tipe Akun: <b>${escapeHtml(account.accountType ?? 'N/A')}</b> | Balance: <b>$${account.balance.toFixed(2)}</b> | Equity: <b>$${account.equity.toFixed(2)}</b>`
+    );
+  }
+
+  if (feed.lastError) {
+    lines.push('', `⚠️ Error terakhir: <code>${escapeHtml(feed.lastError)}</code>`);
+  }
+
+  if (feed.lastTickWib) {
+    lines.push('', `🕒 Tick terakhir: ${escapeHtml(feed.lastTickWib)}`);
+  }
+
+  return lines.join('\n');
+}
+
+export function formatFeedStaleAlertMessage(feed: FeedHealthSnapshot): string {
+  return [
+    '🔴 <b>PERINGATAN FEED TERPUTUS / HARGA BASI</b>',
+    '',
+    `• Sumber: <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b>`,
+    `• Simbol: <code>${escapeHtml(feed.symbol)}</code>`,
+    `• Detail: ${escapeHtml(feed.blockReason ?? 'Tidak ada tick baru')}`,
+    '• Tindakan Sistem: Pengiriman sinyal BUY/SELL otomatis <b>DIBLOKIR</b> sementara hingga feed live kembali normal.',
+    ...(feed.lastError ? [`• Error: <code>${escapeHtml(feed.lastError)}</code>`] : []),
+    '',
+    `🕒 ${escapeHtml(formatWibTimestamp(Date.now()))}`,
+  ].join('\n');
+}
+
+export function formatFeedRecoveredAlertMessage(feed: FeedHealthSnapshot): string {
+  return [
+    '✅ <b>FEED RECOVERED — HARGA LIVE NORMAL KEMBALI</b>',
+    '',
+    `• Sumber: <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b>`,
+    `• Simbol: <code>${escapeHtml(feed.symbol)}</code>`,
+    '• Status: Harga real-time kembali mengalir. Pengiriman sinyal otomatis diaktifkan kembali.',
+    '',
+    `🕒 ${escapeHtml(formatWibTimestamp(Date.now()))}`,
+  ].join('\n');
+}
