@@ -147,7 +147,9 @@ export class TelegramTradingBot {
     }
 
     this.rateLimiter = new TelegramRateLimiter();
-    this.bot = new Bot(params.config.telegramBotToken);
+    this.bot = new Bot(params.config.telegramBotToken, {
+      client: { timeoutSeconds: 45 },
+    });
     this.bot.api.config.use(this.rateLimiter.createTransformer());
 
     this.registerSecurityMiddleware();
@@ -503,12 +505,17 @@ export class TelegramTradingBot {
         return;
       }
 
-      const tick = await this.provider.getTick();
-      const alert = this.alertManager.addAlert(targetPrice, tick.bid);
-      await ctx.reply(
-        `✅ Alert <b>#${alert.id}</b> dipasang di harga <b>${alert.targetPrice.toFixed(2)}</b> (${alert.direction}).\n🕒 ${alert.createdAtWib}`,
-        { parse_mode: 'HTML' }
-      );
+      try {
+        const tick = await this.provider.getTick();
+        const alert = this.alertManager.addAlert(targetPrice, tick.bid);
+        await ctx.reply(
+          `✅ Alert <b>#${alert.id}</b> dipasang di harga <b>${alert.targetPrice.toFixed(2)}</b> (${alert.direction}).\n🕒 ${alert.createdAtWib}`,
+          { parse_mode: 'HTML' }
+        );
+      } catch (error) {
+        logger.warn('Gagal memasang /setalert', { error: getErrorMessage(error) });
+        await ctx.reply(`⚠️ Gagal memasang alert: ${getErrorMessage(error)}`);
+      }
     });
 
     this.bot.command('alerts', async (ctx) => {
