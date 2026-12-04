@@ -11,6 +11,7 @@ import { DecisionValidator } from './engine/decisionValidator.js';
 import { EconomicCalendarService } from './engine/economicCalendar.js';
 import { buildLiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
+import { SessionReminderTracker } from './engine/sessionReminder.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
 import { TickMicrostructureAnalyzer } from './engine/tickMicrostructureAnalyzer.js';
 import { SignalDispatcher } from './engine/TradeSignal.js';
@@ -48,6 +49,7 @@ async function bootstrap(): Promise<void> {
   });
   const macroStore = new MacroContextStore(undefined, stateStore);
   const strategyModeStore = new StrategyModeStore(undefined, stateStore);
+  const sessionReminderTracker = new SessionReminderTracker(stateStore);
   const calendarService = new EconomicCalendarService({
     feedUrl: config.economicCalendarUrl,
     blackoutMinutes: config.newsBlackoutMinutes,
@@ -90,6 +92,7 @@ async function bootstrap(): Promise<void> {
     calendarService,
     feedMonitor,
     strategyModeStore,
+    sessionReminderTracker,
     stateStore,
   });
 
@@ -135,6 +138,26 @@ async function bootstrap(): Promise<void> {
         source: feedEval.source,
         symbol: feedEval.symbol,
       });
+    }
+
+    const pendingSessionReminder = sessionReminderTracker.checkPendingReminder(Date.now(), {
+      enabled: bot.isSessionRemindersEnabled(),
+    });
+    if (pendingSessionReminder) {
+      try {
+        await bot.sendSessionReminder(pendingSessionReminder, tick ?? undefined);
+        sessionReminderTracker.markSent(
+          pendingSessionReminder.window.id,
+          pendingSessionReminder.dateKey
+        );
+        logger.info('Pengingat sesi trading terkirim ke Telegram', {
+          sessionId: pendingSessionReminder.window.id,
+          window: pendingSessionReminder.window.windowLabel,
+          dateKey: pendingSessionReminder.dateKey,
+        });
+      } catch (err) {
+        logger.warn('Gagal mengirim pengingat sesi trading', { error: getErrorMessage(err) });
+      }
     }
 
     if (!tick) {

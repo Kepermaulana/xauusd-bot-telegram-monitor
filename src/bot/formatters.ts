@@ -5,12 +5,16 @@ import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
 import { LiveAdvisory, MarketOverview } from '../engine/liveAdvisory.js';
 import { SessionEvaluation } from '../engine/sessionFilter.js';
+import {
+  SessionReminderTrigger,
+  SessionReminderWindowStatus,
+} from '../engine/sessionReminder.js';
 import { StrategyMode } from '../engine/strategyModeStore.js';
 import { TickMicrostructureSnapshot } from '../engine/tickMicrostructureAnalyzer.js';
 import { TradeSignal } from '../engine/TradeSignal.js';
 import { IntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
-import { AccountSnapshot, roundPrice } from '../providers/IMarketDataProvider.js';
+import { AccountSnapshot, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { formatWibTimestamp } from '../utils/time.js';
 
 export function escapeHtml(text: string): string {
@@ -74,6 +78,7 @@ export function formatStartMessage(
     '• /mode [strict|balanced] — Ganti mode strategi (Strict / Balanced)',
     '• /feed — Cek status koneksi live akun Real FBS, latency &amp; kontrak',
     '• /live on | off — Pantauan harga &amp; saran real-time otomatis',
+    '• /sesi [on|off|test] — Pengingat Sesi London (14:30–17:00) &amp; Overlap NY (19:30–22:30 WIB)',
     '• /news — Jadwal berita High-Impact USD hari ini (WIB)',
     '• /macro — Lihat/ubah bias The Fed &amp; Safe Haven',
     '• /price atau /xau — Harga live, Spread, Trend H4/H1, RSI, ATR &amp; Bias',
@@ -670,5 +675,71 @@ export function formatWaitRetestAlertMessage(params: {
     `• Zona Entry Ideal (38.2%–61.8%): <b>${params.zoneLow.toFixed(2)} – ${params.zoneHigh.toFixed(2)}</b>`,
     `• Proyeksi SL: <code>${params.stopLoss.toFixed(2)}</code> | TP1 (1:2): <code>${params.takeProfit1.toFixed(2)}</code> | Lot (${params.riskPercent}%): <code>${params.recommendedLot.toFixed(2)}</code>`,
     `• Catatan: ${escapeHtml(params.reason)}`,
+  ].join('\n');
+}
+
+export function formatSessionReminderMessage(params: {
+  trigger: SessionReminderTrigger;
+  tick?: MarketTick;
+  feed?: FeedHealthSnapshot;
+  isTest?: boolean;
+}): string {
+  const { trigger, tick, feed, isTest } = params;
+  const badge = feed ? formatFeedBadgeLine(feed, tick?.timestampMs) : '';
+
+  const lines = [
+    `<b>${escapeHtml(trigger.window.title)}</b>`,
+    ...(isTest
+      ? ['<code>[SIMULASI TEST PENGINGAT SESI • READ-ONLY]</code>']
+      : ['<code>[PENGINGAT JADWAL SESI • READ-ONLY]</code>']),
+    ...(badge ? [badge] : []),
+    '',
+    `⏰ Jendela Aktif: <b>${escapeHtml(trigger.window.windowLabel)}</b> (Sekarang: <b>${escapeHtml(trigger.clockWib)}</b>)`,
+  ];
+
+  if (tick) {
+    lines.push(
+      `💵 Harga Saat Ini: Bid <b>${tick.bid.toFixed(2)}</b> / Ask <b>${tick.ask.toFixed(2)}</b> (Spread <b>${tick.spreadPoints} pts</b>)`
+    );
+  }
+
+  lines.push(
+    '',
+    '<b>Fokus Monitoring:</b>',
+    ...trigger.window.tips.map((tip) => `• ${escapeHtml(tip)}`),
+    '',
+    '💡 Ketik /analisa untuk rapor 4 syarat lengkap atau <code>/sesi off</code> untuk mematikan pengingat ini.',
+    `🕒 ${escapeHtml(trigger.timestampWib)}`
+  );
+
+  return lines.join('\n');
+}
+
+export function formatSessionStatusMessage(params: {
+  enabled: boolean;
+  activeSession: SessionEvaluation;
+  windowsStatus: SessionReminderWindowStatus[];
+  marketClosed: boolean;
+}): string {
+  const statusBadge = params.enabled ? '🟢 AKTIF' : '⚪ NONAKTIF';
+  const windowLines = params.windowsStatus.map((item) => {
+    const activeTag = item.isActiveNow ? ' 🟢 <i>(Sedang Berlangsung)</i>' : '';
+    const sentTag = item.sentToday ? '✅ Sudah diingatkan hari ini' : '⏳ Menunggu jadwal';
+    return `• <b>${escapeHtml(item.window.shortLabel)}</b> (${escapeHtml(item.window.windowLabel)})${activeTag}\n  Status hari ini: ${sentTag}`;
+  });
+
+  return [
+    '<b>⏰ PENGINGAT SESI TRADING XAU/USD (WIB)</b>',
+    '',
+    `• Status Pengingat: <b>${statusBadge}</b>`,
+    `• Sesi Saat Ini: <b>${escapeHtml(params.activeSession.displayLabel)}</b> (${escapeHtml(params.activeSession.wibClock)})`,
+    `• Status Market: <b>${params.marketClosed ? 'TUTUP (Akhir Pekan)' : 'BUKA'}</b>`,
+    '',
+    '<b>Jadwal Notifikasi Otomatis:</b>',
+    ...windowLines,
+    '',
+    '<b>Perintah:</b>',
+    '• <code>/sesi on</code> / <code>/sesi off</code> — Aktifkan / matikan pengingat',
+    '• <code>/sesi test</code> (atau <code>/sesi test overlap</code>) — Kirim contoh notifikasi',
   ].join('\n');
 }

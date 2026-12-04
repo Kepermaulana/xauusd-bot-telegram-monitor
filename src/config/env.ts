@@ -24,6 +24,7 @@ export interface AppConfig {
   pollIntervalMs: number;
   liveMonitorEnabled: boolean;
   liveUpdateIntervalMs: number;
+  sessionRemindersEnabled: boolean;
   feedStaleSeconds: number;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   metaApiToken?: string;
@@ -63,6 +64,10 @@ const envSchema = z.object({
     .default('true')
     .transform((v) => v === 'true'),
   LIVE_UPDATE_INTERVAL_MS: z.coerce.number().int().min(3000).default(5000),
+  SESSION_REMINDERS_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
   FEED_STALE_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   METAAPI_TOKEN: z.string().optional(),
@@ -141,6 +146,7 @@ export function loadConfig(rawEnv: NodeJS.ProcessEnv = process.env): AppConfig {
     pollIntervalMs: parsed.POLL_INTERVAL_MS,
     liveMonitorEnabled: parsed.LIVE_MONITOR_ENABLED,
     liveUpdateIntervalMs: parsed.LIVE_UPDATE_INTERVAL_MS,
+    sessionRemindersEnabled: parsed.SESSION_REMINDERS_ENABLED,
     feedStaleSeconds: parsed.FEED_STALE_SECONDS,
     logLevel: parsed.LOG_LEVEL,
     metaApiToken: parsed.METAAPI_TOKEN,

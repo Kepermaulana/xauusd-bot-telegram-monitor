@@ -11,13 +11,18 @@ import { buildLiveAdvisory, buildMarketOverview, LiveAdvisory } from '../engine/
 import { FedStance, MacroContextStore, SafeHavenRisk } from '../engine/macroContextStore.js';
 import { calculateLotSize } from '../engine/RiskCalculator.js';
 import { evaluateTradingSession } from '../engine/sessionFilter.js';
+import {
+  SessionReminderId,
+  SessionReminderTracker,
+  SessionReminderTrigger,
+} from '../engine/sessionReminder.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
 import { SignalDispatcher, TradeSignal } from '../engine/TradeSignal.js';
 import { calculateATR, detectSupportResistance, getLatestDefined } from '../indicators/technical.js';
 import { computeIntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
-import { FeedHealthMonitor } from '../providers/feedHealthMonitor.js';
-import { IMarketDataProvider, Timeframe } from '../providers/IMarketDataProvider.js';
+import { FeedHealthMonitor, isGoldMarketClosedWib } from '../providers/feedHealthMonitor.js';
+import { IMarketDataProvider, MarketTick, Timeframe } from '../providers/IMarketDataProvider.js';
 import { BoundedTaskQueue } from '../queue/BoundedTaskQueue.js';
 import { MarketSnapshotService } from '../services/MarketSnapshotService.js';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
@@ -36,6 +41,8 @@ import {
   formatNewsMessage,
   formatPriceMessage,
   formatRiskMessage,
+  formatSessionReminderMessage,
+  formatSessionStatusMessage,
   formatSignalMessage,
   formatStartMessage,
   formatTriggeredAlertMessage,
@@ -48,6 +55,8 @@ import {
   buildModeSelectKeyboard,
   buildModeToggleKeyboard,
   buildPriceKeyboard,
+  buildSessionReminderKeyboard,
+  buildSessionReminderToggleKeyboard,
   buildWebTerminalKeyboard,
 } from './keyboards.js';
 import { TelegramRateLimiter } from './telegramRateLimiter.js';
@@ -58,6 +67,7 @@ const logger = createLogger('TelegramBot');
 interface BotRuntimeState {
   autoSignalEnabled: boolean;
   liveMonitorEnabled: boolean;
+  sessionRemindersEnabled: boolean;
   liveMessageId: number | null;
   lastLiveUpdateMs: number;
 }
@@ -78,6 +88,7 @@ export class TelegramTradingBot {
   private readonly calendarService: EconomicCalendarService;
   private readonly feedMonitor: FeedHealthMonitor;
   private readonly strategyModeStore: StrategyModeStore;
+  private readonly sessionReminderTracker: SessionReminderTracker;
   private readonly stateStore?: SqliteStateStore;
   private readonly rateLimiter: TelegramRateLimiter;
   private readonly taskQueue: BoundedTaskQueue;
@@ -85,6 +96,7 @@ export class TelegramTradingBot {
 
   private autoSignalEnabled = true;
   private liveMonitorEnabled: boolean;
+  private sessionRemindersEnabled: boolean;
   private liveMessageId: number | null = null;
   private lastLiveUpdateMs = 0;
   private lastLiveText = '';
@@ -103,6 +115,7 @@ export class TelegramTradingBot {
     calendarService: EconomicCalendarService;
     feedMonitor: FeedHealthMonitor;
     strategyModeStore: StrategyModeStore;
+    sessionReminderTracker?: SessionReminderTracker;
     stateStore?: SqliteStateStore;
     taskQueue?: BoundedTaskQueue;
   }) {
@@ -125,10 +138,13 @@ export class TelegramTradingBot {
     this.calendarService = params.calendarService;
     this.strategyModeStore = params.strategyModeStore;
     this.stateStore = params.stateStore;
+    this.sessionReminderTracker =
+      params.sessionReminderTracker ?? new SessionReminderTracker(params.stateStore);
     this.taskQueue =
       params.taskQueue ??
       new BoundedTaskQueue({ concurrency: 2, maxQueueSize: 20, defaultTimeoutMs: 20_000 });
     this.liveMonitorEnabled = params.config.liveMonitorEnabled;
+    this.sessionRemindersEnabled = params.config.sessionRemindersEnabled;
 
     const savedRuntime = this.stateStore?.getJson<Partial<BotRuntimeState>>(BOT_RUNTIME_KEY);
     if (savedRuntime) {
@@ -137,6 +153,9 @@ export class TelegramTradingBot {
       }
       if (typeof savedRuntime.liveMonitorEnabled === 'boolean') {
         this.liveMonitorEnabled = savedRuntime.liveMonitorEnabled;
+      }
+      if (typeof savedRuntime.sessionRemindersEnabled === 'boolean') {
+        this.sessionRemindersEnabled = savedRuntime.sessionRemindersEnabled;
       }
       if (typeof savedRuntime.liveMessageId === 'number') {
         this.liveMessageId = savedRuntime.liveMessageId;
@@ -160,6 +179,7 @@ export class TelegramTradingBot {
     this.stateStore?.setJson<BotRuntimeState>(BOT_RUNTIME_KEY, {
       autoSignalEnabled: this.autoSignalEnabled,
       liveMonitorEnabled: this.liveMonitorEnabled,
+      sessionRemindersEnabled: this.sessionRemindersEnabled,
       liveMessageId: this.liveMessageId,
       lastLiveUpdateMs: this.lastLiveUpdateMs,
     });
@@ -175,6 +195,10 @@ export class TelegramTradingBot {
 
   public isLiveMonitorEnabled(): boolean {
     return this.liveMonitorEnabled;
+  }
+
+  public isSessionRemindersEnabled(): boolean {
+    return this.sessionRemindersEnabled;
   }
 
   public async start(): Promise<void> {
@@ -197,6 +221,7 @@ export class TelegramTradingBot {
       { command: 'mode', description: 'Mode strategi: strict | balanced' },
       { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
       { command: 'live', description: 'Live monitor real-time + saran BUY/SELL (on|off)' },
+      { command: 'sesi', description: 'Pengingat Sesi London & Overlap NY (on|off|test)' },
       { command: 'news', description: 'Jadwal berita High-Impact USD hari ini (WIB)' },
       { command: 'macro', description: 'Lihat/ubah bias The Fed & Safe Haven' },
       { command: 'price', description: 'Harga XAU/USD, Spread, Trend, RSI, ATR' },
@@ -330,6 +355,23 @@ export class TelegramTradingBot {
         reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
       }
     );
+  }
+
+  public async sendSessionReminder(
+    trigger: SessionReminderTrigger,
+    tick?: MarketTick,
+    isTest = false
+  ): Promise<void> {
+    const htmlText = formatSessionReminderMessage({
+      trigger,
+      tick,
+      feed: this.feedMonitor.getSnapshot(),
+      isTest,
+    });
+    await this.bot.api.sendMessage(this.config.allowedTelegramChatId, htmlText, {
+      parse_mode: 'HTML',
+      reply_markup: buildSessionReminderKeyboard(this.config.mt5WebTerminalUrl),
+    });
   }
 
   public async syncLiveMonitor(advisory: LiveAdvisory, forceNewMessage = false): Promise<void> {
@@ -544,6 +586,10 @@ export class TelegramTradingBot {
       await this.handleSignalCommand(ctx, (ctx.match ?? '').trim().toLowerCase());
     });
 
+    this.bot.command(['sesi', 'session'], async (ctx) => {
+      await this.handleSesiCommand(ctx, (ctx.match ?? '').trim().toLowerCase());
+    });
+
     // Safe read-only inline callbacks (NO trading execution callbacks)
     this.bot.callbackQuery('cb:feed', async (ctx) => {
       await ctx.answerCallbackQuery({ text: 'Memeriksa status feed...' });
@@ -625,6 +671,20 @@ export class TelegramTradingBot {
         '🧮 Gunakan perintah:\n<code>/risk &lt;modal_usd&gt; [risk_persen]</code>\nContoh: <code>/risk 1000 1</code> (default risk 1%, Contract Size 100 oz/lot)',
         { parse_mode: 'HTML' }
       );
+    });
+
+    this.bot.callbackQuery('cb:sesi:toggle', async (ctx) => {
+      this.sessionRemindersEnabled = !this.sessionRemindersEnabled;
+      this.persistRuntimeState();
+      await ctx.answerCallbackQuery({
+        text: `Pengingat sesi ${this.sessionRemindersEnabled ? 'AKTIF' : 'NONAKTIF'}`,
+      });
+      await this.replySessionStatus(ctx);
+    });
+
+    this.bot.callbackQuery('cb:sesi:test', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Mengirim contoh pengingat sesi...' });
+      await this.sendSessionReminderTest();
     });
   }
 
@@ -741,6 +801,69 @@ export class TelegramTradingBot {
       `Status Auto Signal: <b>${this.autoSignalEnabled ? 'ON' : 'OFF'}</b>\nGunakan: <code>/signal on</code>, <code>/signal off</code>, atau <code>/signal test</code>`,
       { parse_mode: 'HTML' }
     );
+  }
+
+  private async handleSesiCommand(ctx: Context, rawArg: string): Promise<void> {
+    const tokens = rawArg.split(/\s+/).filter(Boolean);
+    const sub = tokens[0] ?? '';
+
+    if (sub === 'on') {
+      this.sessionRemindersEnabled = true;
+      this.persistRuntimeState();
+      await ctx.reply(
+        '🔔 Pengingat Sesi Trading (London 14:30–17:00 WIB &amp; Overlap NY 19:30–22:30 WIB) <b>DIAKTIFKAN</b>.',
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+
+    if (sub === 'off') {
+      this.sessionRemindersEnabled = false;
+      this.persistRuntimeState();
+      await ctx.reply('🔕 Pengingat Sesi Trading <b>DINONAKTIFKAN</b>.', {
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+
+    if (sub === 'test') {
+      const targetArg = tokens[1] ?? '';
+      const preferredId: SessionReminderId | undefined =
+        targetArg === 'overlap' || targetArg === 'ny'
+          ? 'LONDON_NY_OVERLAP'
+          : targetArg === 'london'
+            ? 'LONDON_PRIME'
+            : undefined;
+      await this.sendSessionReminderTest(preferredId);
+      return;
+    }
+
+    await this.replySessionStatus(ctx);
+  }
+
+  private async replySessionStatus(ctx: Context): Promise<void> {
+    const nowMs = Date.now();
+    await ctx.reply(
+      formatSessionStatusMessage({
+        enabled: this.sessionRemindersEnabled,
+        activeSession: evaluateTradingSession(nowMs),
+        windowsStatus: this.sessionReminderTracker.getTodayStatus(nowMs),
+        marketClosed: isGoldMarketClosedWib(nowMs),
+      }),
+      {
+        parse_mode: 'HTML',
+        reply_markup: buildSessionReminderToggleKeyboard(this.sessionRemindersEnabled),
+      }
+    );
+  }
+
+  private async sendSessionReminderTest(preferredId?: SessionReminderId): Promise<void> {
+    const trigger = this.sessionReminderTracker.buildPreviewTrigger(preferredId);
+    let tick: MarketTick | undefined;
+    if (this.provider.isHealthy()) {
+      tick = await this.snapshotService.fetchTrackedTick().catch(() => undefined);
+    }
+    await this.sendSessionReminder(trigger, tick, true);
   }
 
   private async handleMode(ctx: Context, rawArg: string): Promise<void> {

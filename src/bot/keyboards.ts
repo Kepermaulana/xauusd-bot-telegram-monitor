@@ -75,3 +75,18 @@ export function buildModeSelectKeyboard(): InlineKeyboard {
     .text('🔒 Set STRICT', 'cb:mode:strict')
     .text('⚖️ Set BALANCED', 'cb:mode:balanced');
 }
+
+export function buildSessionReminderKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('📊 Analisa', 'cb:analisa')
+    .text('📊 Cek Harga', 'cb:price')
+    .text('📅 News USD', 'cb:news')
+    .row()
+    .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
+}
+
+export function buildSessionReminderToggleKeyboard(enabled: boolean): InlineKeyboard {
+  return new InlineKeyboard()
+    .text(enabled ? '🔕 Matikan Pengingat' : '🔔 Aktifkan Pengingat', 'cb:sesi:toggle')
+    .text('🧪 Test Notif', 'cb:sesi:test');
+}
