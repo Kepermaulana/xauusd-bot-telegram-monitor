@@ -212,6 +212,7 @@ async function bootstrap(): Promise<void> {
       h4Candles: snap.h4,
       h1Candles: snap.h1,
       m15Candles: snap.m15,
+      m5Candles: snap.m5,
       equityUsd: snap.equityUsd,
       riskPercent: config.defaultRiskPercent,
       pointSize: snap.spec.pointSize,
@@ -224,6 +225,10 @@ async function bootstrap(): Promise<void> {
 
     if (autoCheck.blackoutAlertMessage) {
       await bot.sendVolatilityAlert(autoCheck.blackoutAlertMessage);
+    }
+
+    if (autoCheck.overextendedAlertMessage) {
+      await bot.sendVolatilityAlert(autoCheck.overextendedAlertMessage);
     }
 
     if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {

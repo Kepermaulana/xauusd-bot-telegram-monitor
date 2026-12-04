@@ -9,7 +9,7 @@ import {
   getLatestDefined,
 } from '../indicators/technical.js';
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
-import { formatWibTimestamp } from '../utils/time.js';
+import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
 import { TradePlanResult } from './RiskCalculator.js';
 import { validateTradeRisk } from './riskEngine.js';
 import { SignalSide } from './TradeSignal.js';
@@ -123,7 +123,7 @@ export function buildMarketOverview(
     nearestSupport,
     nearestResistance,
     bias,
-    timestampWib: formatWibTimestamp(tick.timestampMs),
+    timestampWib: formatDualWibMt5Timestamp(tick.timestampMs),
   };
 }
 

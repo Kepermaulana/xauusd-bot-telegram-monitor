@@ -105,4 +105,33 @@ export const STRATEGY_CONFIG = {
     minImpulsiveBodyRatio: 0.55,
     minPinBarDominantWickRatio: 0.6,
   },
+  earlyImpulse: {
+    minBodyEfficiency: 0.68,
+    minAtrMultiplier: 1.3,
+    maxAtrMultiplier: 2.2,
+    minTickVelocityRatio: 1.5,
+    minNetTickPressure: 0.3,
+    slAtrMultiplier: 1.0,
+    minRequiredRrr: 2.0,
+    riskPercent: 0.5,
+    compressionLookbackBars: 6,
+    compressionMaxAtrRatio: 0.9,
+    maxFundamentalOpposingScore: 2,
+    maxDxyOpposingChangePercent: 0.35,
+  },
+  overextension: {
+    maxH1AtrFromVwapOrSessionOpen: 2.5,
+  },
+  newsGuard: {
+    preReleaseBlackoutMinutes: 15,
+    postReleaseBlackoutMinutes: 5,
+    postNewsWindowEndMinutes: 30,
+    postNewsMinBodyEfficiency: 0.65,
+    postNewsMaxMedianSpreadRatio: 1.5,
+    postNewsMaxH1AtrExtension: 2.2,
+    postNewsRiskPercent: 0.5,
+  },
+  time: {
+    mt5ServerUtcOffsetHours: 2,
+  },
 } as const;

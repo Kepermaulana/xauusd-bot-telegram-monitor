@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { createLogger } from '../utils/logger.js';
 import { getErrorMessage } from '../utils/errors.js';
-import { formatWibTimestamp, WIB_TIMEZONE } from '../utils/time.js';
+import { WIB_TIMEZONE } from '../utils/time.js';
+import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
 
 const logger = createLogger('EconomicCalendar');
 
@@ -47,10 +48,15 @@ export interface EconomicEvent {
   previous?: string;
 }
 
+export type NewsGuardPhase = 'CLEAR' | 'HARD_BLACKOUT' | 'POST_NEWS_WINDOW';
+
 export interface CalendarCheckResult {
-  status: 'AMAN' | 'NEWS_BLACKOUT';
+  status: 'AMAN' | 'NEWS_BLACKOUT' | 'POST_NEWS_MOMENTUM';
+  phase: NewsGuardPhase;
   isBlackout: boolean;
+  isPostNewsWindow: boolean;
   activeBlackoutEvents: EconomicEvent[];
+  activePostNewsEvents: EconomicEvent[];
   todaysHighImpactUsdEvents: EconomicEvent[];
   source: 'remote' | 'cache' | 'fallback' | 'injected';
 }
@@ -58,6 +64,10 @@ export interface CalendarCheckResult {
 export interface EconomicCalendarOptions {
   cacheFilePath?: string;
   feedUrl?: string;
+  preBlackoutMinutes?: number;
+  postBlackoutMinutes?: number;
+  postNewsWindowEndMinutes?: number;
+  /** Legacy fallback if passed by existing config */
   blackoutMinutes?: number;
   timeoutMs?: number;
   injectedEvents?: EconomicEvent[];
@@ -85,12 +95,27 @@ export function isHighImpactUsdEvent(title: string, country: string, impact: str
   return HIGH_IMPACT_KEYWORDS.test(title);
 }
 
+/**
+ * Evaluates Asymmetric 2-Phase News Guard:
+ * - Phase 1 (Hard Blackout): [T - 15m, T + 5m] -> NEWS_BLACKOUT (blocks all signals)
+ * - Phase 2 (Post-News Window): (T + 5m, T + 30m] -> POST_NEWS_MOMENTUM (conditional continuation)
+ */
 export function evaluateBlackoutWindow(
   events: EconomicEvent[],
   nowMs: number,
-  blackoutMinutes = 30
+  options?: {
+    preBlackoutMinutes?: number;
+    postBlackoutMinutes?: number;
+    postNewsWindowEndMinutes?: number;
+  }
 ): CalendarCheckResult {
-  const windowMs = blackoutMinutes * 60 * 1000;
+  const preMs =
+    (options?.preBlackoutMinutes ?? STRATEGY_CONFIG.newsGuard.preReleaseBlackoutMinutes) * 60_000;
+  const postMs =
+    (options?.postBlackoutMinutes ?? STRATEGY_CONFIG.newsGuard.postReleaseBlackoutMinutes) * 60_000;
+  const postEndMs =
+    (options?.postNewsWindowEndMinutes ?? STRATEGY_CONFIG.newsGuard.postNewsWindowEndMinutes) *
+    60_000;
   const todayWibKey = getWibDateKey(nowMs);
 
   const todaysHighImpactUsdEvents = events
@@ -98,13 +123,26 @@ export function evaluateBlackoutWindow(
     .sort((a, b) => a.timeMs - b.timeMs);
 
   const activeBlackoutEvents = events
-    .filter((e) => Math.abs(nowMs - e.timeMs) <= windowMs)
+    .filter((e) => nowMs >= e.timeMs - preMs && nowMs <= e.timeMs + postMs)
     .sort((a, b) => a.timeMs - b.timeMs);
 
+  const activePostNewsEvents =
+    activeBlackoutEvents.length === 0
+      ? events
+          .filter((e) => nowMs > e.timeMs + postMs && nowMs <= e.timeMs + postEndMs)
+          .sort((a, b) => a.timeMs - b.timeMs)
+      : [];
+
+  const isBlackout = activeBlackoutEvents.length > 0;
+  const isPostNewsWindow = !isBlackout && activePostNewsEvents.length > 0;
+
   return {
-    status: activeBlackoutEvents.length > 0 ? 'NEWS_BLACKOUT' : 'AMAN',
-    isBlackout: activeBlackoutEvents.length > 0,
+    status: isBlackout ? 'NEWS_BLACKOUT' : isPostNewsWindow ? 'POST_NEWS_MOMENTUM' : 'AMAN',
+    phase: isBlackout ? 'HARD_BLACKOUT' : isPostNewsWindow ? 'POST_NEWS_WINDOW' : 'CLEAR',
+    isBlackout,
+    isPostNewsWindow,
     activeBlackoutEvents,
+    activePostNewsEvents,
     todaysHighImpactUsdEvents,
     source: 'injected',
   };
@@ -119,7 +157,9 @@ interface CalendarCachePayload {
 export class EconomicCalendarService {
   private readonly cacheFilePath: string;
   private readonly feedUrl: string;
-  private readonly blackoutMinutes: number;
+  private readonly preBlackoutMinutes: number;
+  private readonly postBlackoutMinutes: number;
+  private readonly postNewsWindowEndMinutes: number;
   private readonly timeoutMs: number;
   private injectedEvents?: EconomicEvent[];
 
@@ -128,7 +168,16 @@ export class EconomicCalendarService {
       options.cacheFilePath ?? path.resolve(process.cwd(), 'data', 'economic-calendar-cache.json');
     this.feedUrl =
       options.feedUrl ?? 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
-    this.blackoutMinutes = options.blackoutMinutes ?? 30;
+    this.preBlackoutMinutes =
+      options.preBlackoutMinutes ?? STRATEGY_CONFIG.newsGuard.preReleaseBlackoutMinutes;
+    this.postBlackoutMinutes =
+      options.postBlackoutMinutes ?? STRATEGY_CONFIG.newsGuard.postReleaseBlackoutMinutes;
+    this.postNewsWindowEndMinutes =
+      options.postNewsWindowEndMinutes ??
+      Math.max(
+        STRATEGY_CONFIG.newsGuard.postNewsWindowEndMinutes,
+        options.blackoutMinutes ?? STRATEGY_CONFIG.newsGuard.postNewsWindowEndMinutes
+      );
     this.timeoutMs = options.timeoutMs ?? STRATEGY_CONFIG.operations.calendarFetchTimeoutMs;
     this.injectedEvents = options.injectedEvents;
   }
@@ -137,16 +186,24 @@ export class EconomicCalendarService {
     this.injectedEvents = events;
   }
 
+  private evaluateEvents(events: EconomicEvent[], nowMs: number): CalendarCheckResult {
+    return evaluateBlackoutWindow(events, nowMs, {
+      preBlackoutMinutes: this.preBlackoutMinutes,
+      postBlackoutMinutes: this.postBlackoutMinutes,
+      postNewsWindowEndMinutes: this.postNewsWindowEndMinutes,
+    });
+  }
+
   public async checkCalendar(nowMs = Date.now()): Promise<CalendarCheckResult> {
     if (this.injectedEvents) {
-      const res = evaluateBlackoutWindow(this.injectedEvents, nowMs, this.blackoutMinutes);
+      const res = this.evaluateEvents(this.injectedEvents, nowMs);
       return { ...res, source: 'injected' };
     }
 
     const todayKey = getWibDateKey(nowMs);
     const cached = this.readCache(todayKey);
     if (cached && nowMs - cached.fetchedAtMs < STRATEGY_CONFIG.operations.calendarCacheTtlMs) {
-      const res = evaluateBlackoutWindow(cached.events, nowMs, this.blackoutMinutes);
+      const res = this.evaluateEvents(cached.events, nowMs);
       return { ...res, source: 'cache' };
     }
 
@@ -176,14 +233,14 @@ export class EconomicCalendarService {
           country: 'USD',
           impact: 'High',
           timeMs,
-          timeWib: formatWibTimestamp(timeMs),
+          timeWib: formatDualWibMt5Timestamp(timeMs),
           forecast: item.forecast,
           previous: item.previous,
         });
       }
 
       this.writeCache({ dateWib: todayKey, fetchedAtMs: nowMs, events });
-      const res = evaluateBlackoutWindow(events, nowMs, this.blackoutMinutes);
+      const res = this.evaluateEvents(events, nowMs);
       return { ...res, source: 'remote' };
     } catch (error) {
       logger.warn('Gagal mengambil kalender ekonomi, memakai cache/fallback aman', {
@@ -191,14 +248,17 @@ export class EconomicCalendarService {
       });
 
       if (cached) {
-        const res = evaluateBlackoutWindow(cached.events, nowMs, this.blackoutMinutes);
+        const res = this.evaluateEvents(cached.events, nowMs);
         return { ...res, source: 'cache' };
       }
 
       return {
         status: 'AMAN',
+        phase: 'CLEAR',
         isBlackout: false,
+        isPostNewsWindow: false,
         activeBlackoutEvents: [],
+        activePostNewsEvents: [],
         todaysHighImpactUsdEvents: [],
         source: 'fallback',
       };

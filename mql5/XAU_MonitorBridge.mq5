@@ -131,10 +131,12 @@ void PushTickAndAccount()
 }
 
 //+------------------------------------------------------------------+
-//| Push closed OHLC candles for M15, H1, H4, D1                     |
+//| Push closed OHLC candles for M1, M5, M15, H1, H4, D1             |
 //+------------------------------------------------------------------+
 void PushCandlesAllTimeframes()
 {
+   PushCandlesForTimeframe("M1",  PERIOD_M1);
+   PushCandlesForTimeframe("M5",  PERIOD_M5);
    PushCandlesForTimeframe("M15", PERIOD_M15);
    PushCandlesForTimeframe("H1",  PERIOD_H1);
    PushCandlesForTimeframe("H4",  PERIOD_H4);

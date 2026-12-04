@@ -1,6 +1,7 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { StrategyMode } from './strategyModeStore.js';
 import { WIB_TIMEZONE } from '../utils/time.js';
+import { formatDualWibMt5Clock } from '../utils/timeNormalizer.js';
 
 export type TradingSessionId =
   | 'ROLLOVER_BLACKOUT'
@@ -33,9 +34,7 @@ function getWibHourMinute(nowMs: number): { hour: number; minute: number; clock:
   const rawHour = Number(map.get('hour') ?? '0');
   const hour = rawHour === 24 ? 0 : rawHour;
   const minute = Number(map.get('minute') ?? '0');
-  const hh = String(hour).padStart(2, '0');
-  const mm = String(minute).padStart(2, '0');
-  return { hour, minute, clock: `${hh}:${mm} WIB` };
+  return { hour, minute, clock: formatDualWibMt5Clock(nowMs) };
 }
 
 /**

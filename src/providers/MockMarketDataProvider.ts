@@ -33,6 +33,8 @@ export class MockMarketDataProvider implements IMarketDataProvider {
   private currentBid: number;
   private dailyOpen: number;
   private candlesByTf: Record<Timeframe, Candle[]> = {
+    M1: [],
+    M5: [],
     M15: [],
     H1: [],
     H4: [],
@@ -115,25 +117,27 @@ export class MockMarketDataProvider implements IMarketDataProvider {
    */
   private seedCandles(): void {
     const nowMs = Date.now();
-    const timeframes: Timeframe[] = ['D1', 'H4', 'H1', 'M15'];
+    const timeframes: Timeframe[] = ['D1', 'H4', 'H1', 'M15', 'M5', 'M1'];
 
     for (const tf of timeframes) {
       const tfMs = TIMEFRAME_MS[tf];
-      const barCount = tf === 'D1' ? 120 : 260;
+      const barCount = tf === 'D1' ? 120 : tf === 'M1' ? 400 : 260;
       const latestBarStart = Math.floor(nowMs / tfMs) * tfMs;
       const candles: Candle[] = [];
 
       let price =
-        this.currentBid - (tf === 'D1' ? 85 : tf === 'H4' ? 38 : tf === 'H1' ? 18 : 8);
+        this.currentBid -
+        (tf === 'D1' ? 85 : tf === 'H4' ? 38 : tf === 'H1' ? 18 : tf === 'M15' ? 8 : tf === 'M5' ? 4 : 2);
       const volatility =
-        tf === 'D1' ? 12.0 : tf === 'H4' ? 5.2 : tf === 'H1' ? 2.8 : 1.4;
+        tf === 'D1' ? 12.0 : tf === 'H4' ? 5.2 : tf === 'H1' ? 2.8 : tf === 'M15' ? 1.4 : tf === 'M5' ? 0.8 : 0.4;
 
       for (let i = barCount - 1; i >= 0; i--) {
         const timeMs = latestBarStart - i * tfMs;
         // Mild bullish macro drift + wave oscillation
         const wave = Math.sin(i * 0.45) * (volatility * 0.65) + Math.cos(i * 0.17) * (volatility * 0.35);
         const drift =
-          0.06 * (tf === 'D1' ? 6.0 : tf === 'H4' ? 2.2 : tf === 'H1' ? 1.0 : 0.45);
+          0.06 *
+          (tf === 'D1' ? 6.0 : tf === 'H4' ? 2.2 : tf === 'H1' ? 1.0 : tf === 'M15' ? 0.45 : tf === 'M5' ? 0.2 : 0.08);
         const open = roundPrice(price);
         const close = roundPrice(open + drift + wave * 0.45);
         const wickUp = Math.abs(Math.sin(i * 1.3)) * volatility * 0.7;
@@ -164,7 +168,7 @@ export class MockMarketDataProvider implements IMarketDataProvider {
   private advanceMarketTick(): void {
     const delta = (Math.random() - 0.495) * 0.65;
     this.currentBid = roundPrice(Math.max(1800, this.currentBid + delta));
-    for (const tf of ['M15', 'H1', 'H4', 'D1'] as Timeframe[]) {
+    for (const tf of ['M1', 'M5', 'M15', 'H1', 'H4', 'D1'] as Timeframe[]) {
       this.syncLatestBar(tf);
     }
   }

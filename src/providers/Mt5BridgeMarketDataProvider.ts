@@ -52,7 +52,7 @@ const candleItemSchema = z.object({
 
 const candlesPayloadSchema = z.object({
   symbol: z.string().min(1),
-  timeframe: z.enum(['M15', 'H1', 'H4', 'D1']),
+  timeframe: z.enum(['M1', 'M5', 'M15', 'H1', 'H4', 'D1']),
   candles: z.array(candleItemSchema).min(1),
 });
 
@@ -79,6 +79,8 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
   private symbolSpec: SymbolSpecification;
   private accountInfo: AccountSnapshot;
   private candlesByTf: Record<Timeframe, Candle[]> = {
+    M1: [],
+    M5: [],
     M15: [],
     H1: [],
     H4: [],
@@ -196,7 +198,8 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const url = req.url ?? '/';
+    const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+    const url = parsedUrl.pathname;
     if (req.method === 'GET' && url === '/health') {
       this.sendJson(res, 200, {
         status: 'ok',
@@ -204,6 +207,8 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
         symbol: this.activeSymbol,
         hasTick: Boolean(this.latestTick),
         candles: {
+          M1: this.candlesByTf.M1.length,
+          M5: this.candlesByTf.M5.length,
           M15: this.candlesByTf.M15.length,
           H1: this.candlesByTf.H1.length,
           H4: this.candlesByTf.H4.length,
@@ -213,15 +218,50 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
       return;
     }
 
-    if (req.method !== 'POST') {
-      this.sendJson(res, 405, { error: 'Method Not Allowed' });
-      return;
-    }
-
     const providedKey = req.headers['x-api-key'];
     const apiKeyHeader = Array.isArray(providedKey) ? providedKey[0] : providedKey;
     if (!apiKeyHeader || !this.timingSafeEqual(apiKeyHeader, this.options.apiKey)) {
       this.sendJson(res, 401, { error: 'Unauthorized: invalid X-API-KEY' });
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/api/mt5/tick') {
+      if (!this.latestTick) {
+        this.sendJson(res, 404, { error: 'No tick available yet' });
+        return;
+      }
+      this.sendJson(res, 200, {
+        tick: this.latestTick,
+        spec: this.symbolSpec,
+        account: this.accountInfo,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && url === '/api/mt5/candles') {
+      const tfRaw = parsedUrl.searchParams.get('timeframe') ?? 'M15';
+      const tfParsed = z.enum(['M1', 'M5', 'M15', 'H1', 'H4', 'D1']).safeParse(tfRaw);
+      if (!tfParsed.success) {
+        this.sendJson(res, 400, { error: `Invalid timeframe: ${tfRaw}` });
+        return;
+      }
+      const countRaw = Number(parsedUrl.searchParams.get('count') ?? '240');
+      const count = Number.isFinite(countRaw) && countRaw > 0 ? Math.min(2000, Math.round(countRaw)) : 240;
+      const list = this.candlesByTf[tfParsed.data];
+      const candles =
+        list.length === 0 && tfParsed.data === 'D1' && this.candlesByTf.H4.length >= 6
+          ? this.aggregateH4ToD1(this.candlesByTf.H4, count)
+          : list.slice(Math.max(0, list.length - count));
+      this.sendJson(res, 200, {
+        symbol: this.activeSymbol,
+        timeframe: tfParsed.data,
+        candles,
+      });
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      this.sendJson(res, 405, { error: 'Method Not Allowed' });
       return;
     }
 
@@ -344,7 +384,8 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
       map.set(c.timeMs, { ...c });
     }
     const sorted = Array.from(map.values()).sort((a, b) => a.timeMs - b.timeMs);
-    this.candlesByTf[timeframe] = sorted.slice(Math.max(0, sorted.length - 400));
+    const maxRetained = timeframe === 'M1' ? 1500 : timeframe === 'M5' ? 600 : 400;
+    this.candlesByTf[timeframe] = sorted.slice(Math.max(0, sorted.length - maxRetained));
   }
 
   private timingSafeEqual(a: string, b: string): boolean {

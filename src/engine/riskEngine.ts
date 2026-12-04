@@ -24,6 +24,8 @@ export interface RiskEngineInput {
   minRequiredRrr?: number;
   /** Optional explicit TP1 override or opposing structural target to enforce RRR */
   customTp1Price?: number;
+  /** Optional explicit SL price override (e.g. breakout structure 1.0x ATR) */
+  customSlPrice?: number;
   opposingSrPrice?: number | null;
 }
 
@@ -60,7 +62,9 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
   );
 
   let stopLoss: number;
-  if (input.side === 'BUY') {
+  if (input.customSlPrice !== undefined && Number.isFinite(input.customSlPrice)) {
+    stopLoss = roundPrice(input.customSlPrice, 2);
+  } else if (input.side === 'BUY') {
     if (input.supportLevel !== null && input.supportLevel < entry) {
       stopLoss = roundPrice(input.supportLevel - atrBuffer, 2);
     } else {

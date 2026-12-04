@@ -27,6 +27,7 @@ export interface LiveMonitorSnapshot {
 
 export interface FullAnalysisSnapshot extends LiveMonitorSnapshot {
   d1: Candle[];
+  m5: Candle[];
 }
 
 /**
@@ -103,17 +104,18 @@ export class MarketSnapshotService {
   }
 
   public async fetchFullAnalysisSnapshot(tickOverride?: MarketTick): Promise<FullAnalysisSnapshot> {
-    const [tick, d1, h4, h1, m15, account] = await Promise.all([
+    const [tick, d1, h4, h1, m15, m5, account] = await Promise.all([
       tickOverride ? Promise.resolve(tickOverride) : this.fetchTrackedTick(),
       this.provider.getCandles('D1', 120),
       this.provider.getCandles('H4', 240),
       this.provider.getCandles('H1', 240),
       this.provider.getCandles('M15', 240),
+      this.provider.getCandles('M5', 160).catch(() => []),
       this.provider.getAccountInfo(),
     ]);
     const spec = this.getBrokerSpec();
     const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
-    return { tick, d1, h4, h1, m15, account, spec, equityUsd };
+    return { tick, d1, h4, h1, m15, m5, account, spec, equityUsd };
   }
 
   public async fetchPriceSnapshot(): Promise<{

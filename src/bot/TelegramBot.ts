@@ -7,6 +7,7 @@ import { createSimulated3StageDecision } from '../engine/decisionSimulator.js';
 import { DecisionValidationResult, DecisionValidator } from '../engine/decisionValidator.js';
 import { EconomicCalendarService } from '../engine/economicCalendar.js';
 import { evaluateFundamental } from '../engine/fundamentalAnalyzer.js';
+import { analyzeForensicWindow } from '../engine/forensicAnalyzer.js';
 import { buildLiveAdvisory, buildMarketOverview, LiveAdvisory } from '../engine/liveAdvisory.js';
 import { FedStance, MacroContextStore, SafeHavenRisk } from '../engine/macroContextStore.js';
 import { calculateLotSize } from '../engine/RiskCalculator.js';
@@ -29,12 +30,15 @@ import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { getErrorMessage } from '../utils/errors.js';
 import { createLogger } from '../utils/logger.js';
 import { formatWibTimestamp } from '../utils/time.js';
+import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
 import {
+  escapeHtml,
   format3StageSignalNotification,
   formatAlertsList,
   formatAnalisaMessage,
   formatFeedBadgeLine,
   formatFeedStatusMessage,
+  formatForensicTelegramMessage,
   formatLiveMonitorMessage,
   formatMacroMessage,
   formatModeMessage,
@@ -218,6 +222,7 @@ export class TelegramTradingBot {
     await this.bot.api.setMyCommands([
       { command: 'start', description: 'Menu interaktif & pintasan MT5 Web' },
       { command: 'analisa', description: 'Analisa 2-Tier + Rapor 4 Syarat & Skor' },
+      { command: 'forensic', description: 'Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)' },
       { command: 'mode', description: 'Mode strategi: strict | balanced' },
       { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
       { command: 'live', description: 'Live monitor real-time + saran BUY/SELL (on|off)' },
@@ -495,6 +500,11 @@ export class TelegramTradingBot {
 
     this.bot.command('analisa', async (ctx) => {
       await this.runQueuedJob(ctx, 'analisa', () => this.handleAnalisa(ctx));
+    });
+
+    this.bot.command('forensic', async (ctx) => {
+      const arg = (ctx.match ?? '').trim();
+      await this.runQueuedJob(ctx, 'forensic', () => this.handleForensic(ctx, arg));
     });
 
     this.bot.command('mode', async (ctx) => {
@@ -934,6 +944,7 @@ export class TelegramTradingBot {
         h4Candles: snap.h4,
         h1Candles: snap.h1,
         m15Candles: snap.m15,
+        m5Candles: snap.m5,
         equityUsd: snap.equityUsd,
         riskPercent: this.config.defaultRiskPercent,
         pointSize: snap.spec.pointSize,
@@ -962,10 +973,44 @@ export class TelegramTradingBot {
     }
   }
 
+  private async handleForensic(ctx: Context, rawArg: string): Promise<void> {
+    try {
+      const [m1, m5, m15, h1, d1, dxy, calendar] = await Promise.all([
+        this.provider.getCandles('M1', 1500).catch(() => []),
+        this.provider.getCandles('M5', 600).catch(() => []),
+        this.provider.getCandles('M15', 400).catch(() => []),
+        this.provider.getCandles('H1', 240).catch(() => []),
+        this.provider.getCandles('D1', 60).catch(() => []),
+        this.dxyProvider.getDxySnapshot().catch(() => undefined),
+        this.calendarService.checkCalendar().catch(() => undefined),
+      ]);
+
+      const report = analyzeForensicWindow({
+        symbol: this.provider.getActiveSymbol?.() ?? this.config.mt5Symbol,
+        windowInput: rawArg || undefined,
+        m1Candles: m1,
+        m5Candles: m5,
+        m15Candles: m15,
+        h1Candles: h1,
+        d1Candles: d1,
+        dxy,
+        calendarEvents: calendar?.todaysHighImpactUsdEvents,
+      });
+
+      await ctx.reply(formatForensicTelegramMessage(report), {
+        parse_mode: 'HTML',
+        reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
+      });
+    } catch (error) {
+      logger.warn('Gagal menjalankan /forensic', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ ${escapeHtml(getErrorMessage(error))}`, { parse_mode: 'HTML' });
+    }
+  }
+
   private async handleNews(ctx: Context): Promise<void> {
     try {
       const calendar = await this.calendarService.checkCalendar();
-      await ctx.reply(formatNewsMessage(calendar, formatWibTimestamp(new Date())), {
+      await ctx.reply(formatNewsMessage(calendar, formatDualWibMt5Timestamp(new Date())), {
         parse_mode: 'HTML',
       });
     } catch (error) {

@@ -76,8 +76,15 @@ async function main(): Promise<void> {
         config.symbolPoint
       );
 
-    const timeframes: Timeframe[] = ['M15', 'H1', 'H4', 'D1'];
-    const candleCounts: Record<Timeframe, number> = { M15: 0, H1: 0, H4: 0, D1: 0 };
+    const timeframes: Timeframe[] = ['M1', 'M5', 'M15', 'H1', 'H4', 'D1'];
+    const candleCounts: Record<Timeframe, number> = {
+      M1: 0,
+      M5: 0,
+      M15: 0,
+      H1: 0,
+      H4: 0,
+      D1: 0,
+    };
 
     for (const tf of timeframes) {
       try {

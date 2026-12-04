@@ -1,5 +1,6 @@
 import {
   formatNewsBlackoutAlertMessage,
+  formatOverextendedAlertMessage,
   formatWaitRetestAlertMessage,
 } from '../bot/formatters.js';
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
@@ -10,9 +11,17 @@ import {
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
-import { formatWibTimestamp } from '../utils/time.js';
+import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
 import { CalendarCheckResult, EconomicCalendarService } from './economicCalendar.js';
 import { evaluateFundamental, FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
+import {
+  EarlyImpulseEvaluation,
+  evaluateEarlyImpulseBreakout,
+  evaluateOverextensionGuard,
+  evaluatePostNewsContinuation,
+  OverextensionGuardResult,
+  PostNewsContinuationResult,
+} from './impulseBreakout.js';
 import { MacroContextStore } from './macroContextStore.js';
 import { calculateLotSize } from './RiskCalculator.js';
 import { RiskValidationResult, validateTradeRisk } from './riskEngine.js';
@@ -35,12 +44,21 @@ export type DecisionVerdict = 'BUY' | 'SELL' | 'WAIT_RETEST' | 'WAIT_AND_SEE';
 export type DecisionLabel =
   | 'STRONG BUY'
   | 'MODERATE BUY'
+  | 'EARLY IMPULSE BUY'
+  | 'POST-NEWS MOMENTUM BUY'
   | 'STRONG SELL'
   | 'MODERATE SELL'
+  | 'EARLY IMPULSE SELL'
+  | 'POST-NEWS MOMENTUM SELL'
   | 'WAIT RETEST'
   | 'WAIT & SEE';
 
-export type SetupTier = 'TIER_1_SWING' | 'TIER_2_INTRADAY' | null;
+export type SetupTier =
+  | 'TIER_1_SWING'
+  | 'TIER_2_INTRADAY'
+  | 'TIER_2B_EARLY_IMPULSE'
+  | 'TIER_2C_POST_NEWS'
+  | null;
 
 export interface GateStatus {
   passed: boolean;
@@ -89,6 +107,9 @@ export interface DecisionValidationResult {
   session: SessionEvaluation;
   tickMicrostructure: TickMicrostructureSnapshot;
   vwapEvaluation: VwapLocationEvaluation | null;
+  overextension: OverextensionGuardResult;
+  earlyImpulse: EarlyImpulseEvaluation;
+  postNews: PostNewsContinuationResult;
   risk: RiskValidationResult | null;
   signal: TradeSignal | null;
   isNewsBlackout: boolean;
@@ -102,6 +123,7 @@ export interface DecisionInput {
   h4Candles: Candle[];
   h1Candles: Candle[];
   m15Candles: Candle[];
+  m5Candles?: Candle[];
   equityUsd: number;
   riskPercent: number;
   pointSize: number;
@@ -120,6 +142,7 @@ export interface AutoSignalCheckResult {
   emittedSignal: TradeSignal | null;
   blackoutAlertMessage: string | null;
   retestAlertMessage: string | null;
+  overextendedAlertMessage: string | null;
   suppressedReason?: string;
 }
 
@@ -363,6 +386,9 @@ interface PersistedSignalGuardState {
   lastNotifiedRetestCandleTimeMs: number | null;
   lastNotifiedRetestSide: SignalSide | null;
   lastNotifiedRetestAtMs: number | null;
+  lastNotifiedOverextendedCandleTimeMs: number | null;
+  lastNotifiedOverextendedSide: SignalSide | null;
+  lastNotifiedOverextendedAtMs: number | null;
 }
 
 const SIGNAL_GUARD_KEY = 'signal_guard';
@@ -382,6 +408,9 @@ export class DecisionValidator {
   private lastNotifiedRetestCandleTimeMs: number | null = null;
   private lastNotifiedRetestSide: SignalSide | null = null;
   private lastNotifiedRetestAtMs: number | null = null;
+  private lastNotifiedOverextendedCandleTimeMs: number | null = null;
+  private lastNotifiedOverextendedSide: SignalSide | null = null;
+  private lastNotifiedOverextendedAtMs: number | null = null;
 
   constructor(params: {
     dxyProvider: DxyProvider;
@@ -422,6 +451,18 @@ export class DecisionValidator {
           : null;
       this.lastNotifiedRetestAtMs =
         typeof saved.lastNotifiedRetestAtMs === 'number' ? saved.lastNotifiedRetestAtMs : null;
+      this.lastNotifiedOverextendedCandleTimeMs =
+        typeof saved.lastNotifiedOverextendedCandleTimeMs === 'number'
+          ? saved.lastNotifiedOverextendedCandleTimeMs
+          : null;
+      this.lastNotifiedOverextendedSide =
+        saved.lastNotifiedOverextendedSide === 'BUY' || saved.lastNotifiedOverextendedSide === 'SELL'
+          ? saved.lastNotifiedOverextendedSide
+          : null;
+      this.lastNotifiedOverextendedAtMs =
+        typeof saved.lastNotifiedOverextendedAtMs === 'number'
+          ? saved.lastNotifiedOverextendedAtMs
+          : null;
     }
   }
 
@@ -433,6 +474,9 @@ export class DecisionValidator {
       lastNotifiedRetestCandleTimeMs: this.lastNotifiedRetestCandleTimeMs,
       lastNotifiedRetestSide: this.lastNotifiedRetestSide,
       lastNotifiedRetestAtMs: this.lastNotifiedRetestAtMs,
+      lastNotifiedOverextendedCandleTimeMs: this.lastNotifiedOverextendedCandleTimeMs,
+      lastNotifiedOverextendedSide: this.lastNotifiedOverextendedSide,
+      lastNotifiedOverextendedAtMs: this.lastNotifiedOverextendedAtMs,
     });
   }
 
@@ -445,7 +489,7 @@ export class DecisionValidator {
    */
   public async validate(input: DecisionInput): Promise<DecisionValidationResult> {
     const nowMs = input.nowMs ?? Date.now();
-    const timestampWib = formatWibTimestamp(nowMs);
+    const timestampWib = formatDualWibMt5Timestamp(nowMs);
     const strategyMode: StrategyMode = input.strategyMode ?? this.getActiveStrategyMode();
 
     const [calendar, dxy] = await Promise.all([
@@ -472,12 +516,47 @@ export class DecisionValidator {
       currentPrice: input.tick.bid,
     });
 
-    // Hard Guardrail #1: Economic Calendar & Rollover Blackout
+    // Rule 2: Overextension Exhaustion Guard (H1 ATR distance from VWAP & active Session Open)
+    const baseOverextension = evaluateOverextensionGuard({
+      price: input.tick.bid,
+      h1Candles: input.h1Candles,
+      m15Candles: input.m15Candles,
+      vwapContext: technical.vwapContext,
+      session,
+      nowMs,
+    });
+
+    // Asymmetric News Guard Phase 2: Post-News Continuation (T+5m to T+30m)
+    const postNews = evaluatePostNewsContinuation({
+      activePostNewsEvents: calendar.isPostNewsWindow ? calendar.activePostNewsEvents : [],
+      tick: input.tick,
+      m5Candles: input.m5Candles,
+      m15Candles: input.m15Candles,
+      h1Candles: input.h1Candles,
+      vwapContext: technical.vwapContext,
+      tickMicrostructure,
+      maxSpreadPoints: input.maxSpreadPoints,
+      nowMs,
+    });
+
+    const overextension: OverextensionGuardResult =
+      !baseOverextension.isOverextended && postNews.isOverextended && postNews.overextendedBanner
+        ? {
+            ...baseOverextension,
+            isOverextended: true,
+            blockedSide: postNews.side,
+            h1Atr14: postNews.h1Atr14 || baseOverextension.h1Atr14,
+            maxDirectionalAtr: postNews.extensionAtr,
+            banner: postNews.overextendedBanner,
+          }
+        : baseOverextension;
+
+    // Hard Guardrail #1: Asymmetric 2-Phase News Guard & Rollover Blackout
     const gate1Calendar: GateStatus = calendar.isBlackout
       ? {
           passed: false,
           title: '1. Kalender & Sesi',
-          detail: `NEWS_BLACKOUT: ${calendar.activeBlackoutEvents.map((e) => e.title).join(', ')} (±30m)`,
+          detail: `NEWS_BLACKOUT: ${calendar.activeBlackoutEvents.map((e) => e.title).join(', ')} (T-15m s/d T+5m)`,
         }
       : session.isBlackout
         ? {
@@ -485,20 +564,47 @@ export class DecisionValidator {
             title: '1. Kalender & Sesi',
             detail: session.detail,
           }
-        : {
-            passed: true,
-            title: '1. Kalender & Sesi',
-            detail: `${session.displayLabel} (${session.wibClock}) | News Aman (${calendar.todaysHighImpactUsdEvents.length} event USD hari ini)`,
-          };
+        : calendar.isPostNewsWindow
+          ? {
+              passed: postNews.triggered,
+              title: '1. Kalender & Sesi',
+              detail: postNews.triggered
+                ? `⚡ POST-NEWS MOMENTUM (${postNews.eventTitle ?? 'USD News'}): Spread aman & breakout M5 terkonfirmasi`
+                : `⚡ POST-NEWS MOMENTUM DITAHAN: ${postNews.rejectReason ?? 'Syarat keamanan pasca-berita belum terpenuhi'}`,
+            }
+          : {
+              passed: true,
+              title: '1. Kalender & Sesi',
+              detail: `${session.displayLabel} (${session.wibClock}) | News Aman (${calendar.todaysHighImpactUsdEvents.length} event USD hari ini)`,
+            };
 
-    // Tier 1 Swing Eligibility Check
+    // Tier 1 Swing Eligibility Check (disabled during Phase 2 Post-News Window so strict post-news checks govern)
     const tier1TrendValid =
       technical.overallStructure === 'UPTREND' || technical.overallStructure === 'DOWNTREND';
     const tier1FundOpposed =
       (technical.overallStructure === 'UPTREND' && fundamental.score <= -2) ||
       (technical.overallStructure === 'DOWNTREND' && fundamental.score >= 2);
     const tier1Direction: SignalSide | null =
-      tier1TrendValid && !tier1FundOpposed ? technical.candidateSide : null;
+      !calendar.isPostNewsWindow && tier1TrendValid && !tier1FundOpposed
+        ? technical.candidateSide
+        : null;
+
+    // Rule 1: Early Impulse Breakout Detector (TIER 2B — Momentum Expansion)
+    const earlyImpulse = evaluateEarlyImpulseBreakout({
+      tick: input.tick,
+      m5Candles: input.m5Candles,
+      m15Candles: input.m15Candles,
+      h1Candles: input.h1Candles,
+      vwapContext: technical.vwapContext,
+      sr: technical.sr,
+      liquiditySweep: technical.liquiditySweep,
+      tickMicrostructure,
+      fundamental,
+      session,
+      overextension,
+      maxSpreadPoints: input.maxSpreadPoints,
+      nowMs,
+    });
 
     let tier1Risk: RiskValidationResult | null = null;
     if (tier1Direction) {
@@ -522,15 +628,25 @@ export class DecisionValidator {
       });
     }
 
+    const tier1Overextended =
+      tier1Direction !== null &&
+      overextension.isOverextended &&
+      overextension.blockedSide === tier1Direction;
+
     const tier1Passed =
       !calendar.isBlackout &&
+      !calendar.isPostNewsWindow &&
+      !session.isBlackout &&
+      !tier1Overextended &&
       tier1Direction !== null &&
       tier1Risk !== null &&
       tier1Risk.passed;
 
-    // Tier 2 Intraday Momentum Check (Balanced Mode only when Tier 1 does not trigger)
+    // Tier 2B & Tier 2 Intraday Momentum Check (Balanced Mode when Tier 1 does not trigger)
     const tier2Side =
-      strategyMode === 'balanced' && !tier1Passed ? technical.tier2Direction : null;
+      strategyMode === 'balanced' && !tier1Passed && !calendar.isPostNewsWindow
+        ? technical.tier2Direction
+        : null;
 
     let tier: SetupTier = null;
     let evaluatedSide: SignalSide | null = null;
@@ -545,6 +661,81 @@ export class DecisionValidator {
       evaluatedSide = tier1Direction;
       effectiveRiskPercent = input.riskPercent;
       risk = tier1Risk;
+    } else if (calendar.isPostNewsWindow) {
+      // Phase 2 Post-News Continuation Window: only allow entry when ALL safety checks pass (0.5% risk)
+      if (!session.isBlackout && postNews.triggered && postNews.side) {
+        const pnSide = postNews.side;
+        const pnRiskPct = STRATEGY_CONFIG.newsGuard.postNewsRiskPercent;
+        const pnRisk = validateTradeRisk({
+          side: pnSide,
+          bid: input.tick.bid,
+          ask: input.tick.ask,
+          spreadPoints: input.tick.spreadPoints,
+          maxSpreadPoints: input.maxSpreadPoints,
+          atr14: postNews.m5Atr14,
+          supportLevel: technical.sr.nearestSupport,
+          resistanceLevel: technical.sr.nearestResistance,
+          customSlPrice: postNews.suggestedSlPrice ?? undefined,
+          equityUsd: input.equityUsd,
+          riskPercent: pnRiskPct,
+          pointSize: input.pointSize,
+          contractSize: input.contractSize,
+          minLot: input.minLot,
+          maxLot: input.maxLot,
+          lotStep: input.lotStep,
+          minRequiredRrr: STRATEGY_CONFIG.risk.tier1MinRrr,
+        });
+
+        evaluatedSide = pnSide;
+        effectiveRiskPercent = pnRiskPct;
+        risk = pnRisk;
+        isCounterTrendD1 =
+          (pnSide === 'SELL' && technical.d1Structure.trend === 'UPTREND') ||
+          (pnSide === 'BUY' && technical.d1Structure.trend === 'DOWNTREND');
+        if (pnRisk.passed) {
+          tier = 'TIER_2C_POST_NEWS';
+        }
+      } else if (postNews.side) {
+        evaluatedSide = postNews.side;
+      }
+    } else if (
+      strategyMode === 'balanced' &&
+      !calendar.isBlackout &&
+      !session.isBlackout &&
+      earlyImpulse.triggered &&
+      earlyImpulse.side
+    ) {
+      const earlySide = earlyImpulse.side;
+      const earlyRiskPct = STRATEGY_CONFIG.earlyImpulse.riskPercent;
+      const earlyRisk = validateTradeRisk({
+        side: earlySide,
+        bid: input.tick.bid,
+        ask: input.tick.ask,
+        spreadPoints: input.tick.spreadPoints,
+        maxSpreadPoints: input.maxSpreadPoints,
+        atr14: earlyImpulse.tfAtr14,
+        supportLevel: technical.sr.nearestSupport,
+        resistanceLevel: technical.sr.nearestResistance,
+        customSlPrice: earlyImpulse.suggestedSlPrice ?? undefined,
+        equityUsd: input.equityUsd,
+        riskPercent: earlyRiskPct,
+        pointSize: input.pointSize,
+        contractSize: input.contractSize,
+        minLot: input.minLot,
+        maxLot: input.maxLot,
+        lotStep: input.lotStep,
+        minRequiredRrr: STRATEGY_CONFIG.earlyImpulse.minRequiredRrr,
+      });
+
+      evaluatedSide = earlySide;
+      effectiveRiskPercent = earlyRiskPct;
+      risk = earlyRisk;
+      isCounterTrendD1 =
+        (earlySide === 'SELL' && technical.d1Structure.trend === 'UPTREND') ||
+        (earlySide === 'BUY' && technical.d1Structure.trend === 'DOWNTREND');
+      if (earlyRisk.passed) {
+        tier = 'TIER_2B_EARLY_IMPULSE';
+      }
     } else if (strategyMode === 'balanced' && tier2Side) {
       evaluatedSide = tier2Side;
       isCounterTrendD1 =
@@ -604,8 +795,11 @@ export class DecisionValidator {
         (tier2Side === 'SELL'
           ? vwapValue - input.tick.bid > technical.atr14 * 2.5
           : input.tick.ask - vwapValue > technical.atr14 * 2.5);
+      const h1Overextended =
+        overextension.isOverextended && overextension.blockedSide === tier2Side;
 
-      isOverextended = distanceFromAnchor > retestProximityLimit || vwapOverextended;
+      isOverextended =
+        distanceFromAnchor > retestProximityLimit || vwapOverextended || h1Overextended;
 
       risk = validateTradeRisk({
         side: tier2Side,
@@ -701,6 +895,10 @@ export class DecisionValidator {
       ? this.tickAnalyzer.evaluateDirection(evaluatedSide, tickMicrostructure)
       : null;
 
+    if (evaluatedSide && overextension.isOverextended && overextension.blockedSide === evaluatedSide) {
+      isOverextended = true;
+    }
+
     const confluenceScore = computeConfluenceScore({
       evaluatedSide,
       technical,
@@ -716,6 +914,12 @@ export class DecisionValidator {
     if (tier === 'TIER_1_SWING') {
       gate2Passed = true;
       gate2Detail = `Tier 1 Swing: D1 (${technical.d1Structure.trend}) & H4 (${technical.h4Structure.trend}) searah | Fundamental: ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
+    } else if (tier === 'TIER_2C_POST_NEWS') {
+      gate2Passed = true;
+      gate2Detail = `⚡ POST-NEWS MOMENTUM (M5, Risk ${effectiveRiskPercent}%): ${postNews.eventTitle ?? 'USD News'} | Fund ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
+    } else if (tier === 'TIER_2B_EARLY_IMPULSE') {
+      gate2Passed = true;
+      gate2Detail = `Tier 2B Early Impulse (${earlyImpulse.timeframe}): ${session.displayLabel} | Fund ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
     } else if (tier === 'TIER_2_INTRADAY' || retestPlan) {
       gate2Passed = true;
       const counterTag = isCounterTrendD1 ? ' | ⚠️ COUNTER-TREND D1' : '';
@@ -736,17 +940,29 @@ export class DecisionValidator {
     };
 
     // Gate 3 Diagnostic Status
+    const overextensionGateBlocked =
+      overextension.isOverextended &&
+      (evaluatedSide === null || overextension.blockedSide === evaluatedSide);
     const gate3Passed =
       !technical.volatilityRegime.isDeadMarket &&
+      !overextensionGateBlocked &&
       !(vwapEvaluation?.blockedByOpposingDayLevel ?? false) &&
       !(microCheck?.opposed ?? false) &&
-      (tier === 'TIER_1_SWING' ? technical.passed : tier === 'TIER_2_INTRADAY');
+      (tier === 'TIER_1_SWING'
+        ? technical.passed
+        : tier === 'TIER_2_INTRADAY' ||
+          tier === 'TIER_2B_EARLY_IMPULSE' ||
+          tier === 'TIER_2C_POST_NEWS');
 
     let gate3RejectDetail =
       retestPlan
         ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
-        : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
-    if (technical.volatilityRegime.isDeadMarket) {
+        : calendar.isPostNewsWindow && !postNews.triggered && postNews.rejectReason
+          ? postNews.rejectReason
+          : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
+    if (overextensionGateBlocked && overextension.banner) {
+      gate3RejectDetail = overextension.banner;
+    } else if (technical.volatilityRegime.isDeadMarket) {
       gate3RejectDetail = technical.volatilityRegime.detail;
     } else if (vwapEvaluation?.blockedByOpposingDayLevel && vwapEvaluation.reason) {
       gate3RejectDetail = vwapEvaluation.reason;
@@ -761,7 +977,11 @@ export class DecisionValidator {
           detail:
             tier === 'TIER_1_SWING'
               ? technical.summary
-              : technical.tier2Reasons.join(' | ') || technical.summary,
+              : tier === 'TIER_2C_POST_NEWS'
+                ? postNews.reasons.join(' | ')
+                : tier === 'TIER_2B_EARLY_IMPULSE'
+                  ? earlyImpulse.reasons.join(' | ')
+                  : technical.tier2Reasons.join(' | ') || technical.summary,
         }
       : {
           passed: false,
@@ -770,30 +990,34 @@ export class DecisionValidator {
         };
 
     // Gate 4 Diagnostic Status
-    const minRrrRequired = tier === 'TIER_2_INTRADAY' || strategyMode === 'balanced' ? 1.5 : 2.0;
+    const minRrrRequired = tier === 'TIER_2_INTRADAY' ? 1.5 : 2.0;
     const spreadGuardPassed = !tickMicrostructure.isSpreadAnomaly;
     const gate4Risk: GateStatus = risk
-      ? risk.passed && !isOverextended && spreadGuardPassed
+      ? risk.passed && !isOverextended && !overextensionGateBlocked && spreadGuardPassed
         ? {
             passed: true,
             title: '4. Risk & Spread',
-            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts (Median ${tickMicrostructure.medianSpreadPoints} pts) | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_1_SWING' ? '2.0' : '1.5'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%)`,
+            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts (Median ${tickMicrostructure.medianSpreadPoints} pts) | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_2_INTRADAY' ? '1.5' : '2.0'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%)`,
           }
         : {
             passed: false,
             title: '4. Risk & Spread',
             detail: !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
               ? tickMicrostructure.spreadAnomalyReason
-              : isOverextended && risk.passed
-                ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
-                : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
+              : overextensionGateBlocked && overextension.banner
+                ? overextension.banner
+                : isOverextended && risk.passed
+                  ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
+                  : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
           }
       : {
           passed: false,
           title: '4. Risk & Spread',
           detail: !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
             ? tickMicrostructure.spreadAnomalyReason
-            : `Spread ${input.tick.spreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
+            : overextensionGateBlocked && overextension.banner
+              ? overextension.banner
+              : `Spread ${input.tick.spreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
         };
 
     // Final Verdict & Session-Adjusted Score Mapping
@@ -807,6 +1031,7 @@ export class DecisionValidator {
       !session.isBlackout &&
       !technical.volatilityRegime.isDeadMarket &&
       !tickMicrostructure.isSpreadAnomaly &&
+      !overextensionGateBlocked &&
       !(vwapEvaluation?.blockedByOpposingDayLevel ?? false) &&
       !(microCheck?.opposed ?? false) &&
       risk !== null &&
@@ -814,6 +1039,69 @@ export class DecisionValidator {
       !isOverextended;
 
     if (
+      hardGuardrailsOk &&
+      evaluatedSide &&
+      risk &&
+      tier === 'TIER_2C_POST_NEWS' &&
+      calendar.isPostNewsWindow &&
+      postNews.triggered
+    ) {
+      decision = evaluatedSide;
+      decisionLabel =
+        evaluatedSide === 'BUY' ? 'POST-NEWS MOMENTUM BUY' : 'POST-NEWS MOMENTUM SELL';
+      const breakoutTimeMs = postNews.breakoutBar?.timeMs ?? nowMs;
+      signal = {
+        symbol: input.symbol,
+        timeframe: 'M5',
+        side: evaluatedSide,
+        entry: risk.entry,
+        stopLoss: risk.stopLoss,
+        takeProfit1: risk.takeProfit1,
+        takeProfit2: risk.takeProfit2,
+        rrr: risk.rrr,
+        recommendedLot: risk.recommendedLot,
+        spread: input.tick.spreadPoints,
+        reasons: [
+          `⚡ POST-NEWS MOMENTUM (M5, RISK ${effectiveRiskPercent}%)`,
+          ...postNews.reasons,
+          ...fundamental.reasons,
+          `Kalender: ${calendar.status}`,
+        ],
+        timestampWib,
+        candleTimeMs: breakoutTimeMs,
+      };
+    } else if (
+      hardGuardrailsOk &&
+      evaluatedSide &&
+      risk &&
+      tier === 'TIER_2B_EARLY_IMPULSE' &&
+      strategyMode === 'balanced' &&
+      earlyImpulse.triggered
+    ) {
+      decision = evaluatedSide;
+      decisionLabel = evaluatedSide === 'BUY' ? 'EARLY IMPULSE BUY' : 'EARLY IMPULSE SELL';
+      const breakoutTimeMs = earlyImpulse.breakoutBar?.timeMs ?? nowMs;
+      signal = {
+        symbol: input.symbol,
+        timeframe: earlyImpulse.timeframe,
+        side: evaluatedSide,
+        entry: risk.entry,
+        stopLoss: risk.stopLoss,
+        takeProfit1: risk.takeProfit1,
+        takeProfit2: risk.takeProfit2,
+        rrr: risk.rrr,
+        recommendedLot: risk.recommendedLot,
+        spread: input.tick.spreadPoints,
+        reasons: [
+          `🚀 TIER 2B: MOMENTUM EXPANSION (${earlyImpulse.timeframe}, RISK ${effectiveRiskPercent}%)`,
+          ...earlyImpulse.reasons,
+          ...fundamental.reasons,
+          `Kalender: ${calendar.status}`,
+        ],
+        timestampWib,
+        candleTimeMs: breakoutTimeMs,
+      };
+    } else if (
       hardGuardrailsOk &&
       evaluatedSide &&
       risk &&
@@ -905,6 +1193,9 @@ export class DecisionValidator {
       session,
       tickMicrostructure,
       vwapEvaluation,
+      overextension,
+      earlyImpulse,
+      postNews,
       risk,
       signal,
       isNewsBlackout: calendar.isBlackout,
@@ -913,7 +1204,7 @@ export class DecisionValidator {
   }
 
   /**
-   * Stateful background evaluation on closed M15 candle with deduplication & cooldown.
+   * Stateful background evaluation on closed candle with deduplication & cooldown.
    */
   public async evaluateForAutoSignal(input: DecisionInput): Promise<AutoSignalCheckResult> {
     const nowMs = input.nowMs ?? Date.now();
@@ -922,6 +1213,7 @@ export class DecisionValidator {
     const latestClosed = closedM15[closedM15.length - 1];
 
     const validation = await this.validate(input);
+    const triggerCandleTimeMs = validation.signal?.candleTimeMs ?? latestClosed?.timeMs ?? null;
 
     let guardDirty = false;
 
@@ -938,11 +1230,44 @@ export class DecisionValidator {
       }
     }
 
+    let overextendedAlertMessage: string | null = null;
+    if (
+      validation.overextension.isOverextended &&
+      validation.overextension.banner &&
+      validation.overextension.blockedSide &&
+      latestClosed
+    ) {
+      const ovSide = validation.overextension.blockedSide;
+      const sameCandleAndSide =
+        this.lastNotifiedOverextendedCandleTimeMs === latestClosed.timeMs &&
+        this.lastNotifiedOverextendedSide === ovSide;
+      const withinOvCooldown =
+        this.lastNotifiedOverextendedSide === ovSide &&
+        this.lastNotifiedOverextendedAtMs !== null &&
+        nowMs - this.lastNotifiedOverextendedAtMs < this.cooldownMs;
+
+      if (!sameCandleAndSide && !withinOvCooldown) {
+        this.lastNotifiedOverextendedCandleTimeMs = latestClosed.timeMs;
+        this.lastNotifiedOverextendedSide = ovSide;
+        this.lastNotifiedOverextendedAtMs = nowMs;
+        guardDirty = true;
+        overextendedAlertMessage = formatOverextendedAlertMessage({
+          symbol: input.symbol,
+          banner: validation.overextension.banner,
+          bid: input.tick.bid,
+          ask: input.tick.ask,
+          vwap: validation.technical.vwapContext.vwap,
+          h1Atr14: validation.overextension.h1Atr14,
+        });
+      }
+    }
+
     let retestAlertMessage: string | null = null;
     if (
       validation.decision === 'WAIT_RETEST' &&
       validation.retestPlan &&
-      latestClosed
+      latestClosed &&
+      !validation.overextension.isOverextended
     ) {
       const rp = validation.retestPlan;
       const sameCandleAndSide =
@@ -976,7 +1301,7 @@ export class DecisionValidator {
       }
     }
 
-    if (!validation.signal || !latestClosed) {
+    if (!validation.signal || triggerCandleTimeMs === null) {
       if (guardDirty) {
         this.persistGuardState();
       }
@@ -985,14 +1310,17 @@ export class DecisionValidator {
         emittedSignal: null,
         blackoutAlertMessage,
         retestAlertMessage,
+        overextendedAlertMessage,
         suppressedReason:
-          validation.decision === 'WAIT_RETEST'
-            ? `WAIT RETEST zona ${validation.retestPlan?.zoneLow.toFixed(2)}-${validation.retestPlan?.zoneHigh.toFixed(2)}`
-            : `Skor ${validation.confluenceScore.total}/100 belum memenuhi syarat entry`,
+          validation.overextension.isOverextended && validation.overextension.banner
+            ? validation.overextension.banner
+            : validation.decision === 'WAIT_RETEST'
+              ? `WAIT RETEST zona ${validation.retestPlan?.zoneLow.toFixed(2)}-${validation.retestPlan?.zoneHigh.toFixed(2)}`
+              : `Skor ${validation.confluenceScore.total}/100 belum memenuhi syarat entry`,
       };
     }
 
-    if (this.lastEvaluatedCandleTimeMs === latestClosed.timeMs) {
+    if (this.lastEvaluatedCandleTimeMs === triggerCandleTimeMs) {
       if (guardDirty) {
         this.persistGuardState();
       }
@@ -1001,7 +1329,8 @@ export class DecisionValidator {
         emittedSignal: null,
         blackoutAlertMessage,
         retestAlertMessage,
-        suppressedReason: 'Candle M15 sudah pernah memicu sinyal (dedup)',
+        overextendedAlertMessage,
+        suppressedReason: `Candle ${validation.signal.timeframe} sudah pernah memicu sinyal (dedup)`,
       };
     }
 
@@ -1017,11 +1346,12 @@ export class DecisionValidator {
         emittedSignal: null,
         blackoutAlertMessage,
         retestAlertMessage,
+        overextendedAlertMessage,
         suppressedReason: 'Masih dalam cooldown window sinyal',
       };
     }
 
-    this.lastEvaluatedCandleTimeMs = latestClosed.timeMs;
+    this.lastEvaluatedCandleTimeMs = triggerCandleTimeMs;
     this.lastSignalEmittedAtMs = nowMs;
     this.persistGuardState();
 
@@ -1030,6 +1360,7 @@ export class DecisionValidator {
       emittedSignal: validation.signal,
       blackoutAlertMessage,
       retestAlertMessage,
+      overextendedAlertMessage,
     };
   }
 
@@ -1040,6 +1371,9 @@ export class DecisionValidator {
     this.lastNotifiedRetestCandleTimeMs = null;
     this.lastNotifiedRetestSide = null;
     this.lastNotifiedRetestAtMs = null;
+    this.lastNotifiedOverextendedCandleTimeMs = null;
+    this.lastNotifiedOverextendedSide = null;
+    this.lastNotifiedOverextendedAtMs = null;
     this.persistGuardState();
   }
 }

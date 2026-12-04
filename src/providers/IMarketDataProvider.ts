@@ -1,4 +1,4 @@
-export type Timeframe = 'M15' | 'H1' | 'H4' | 'D1';
+export type Timeframe = 'M1' | 'M5' | 'M15' | 'H1' | 'H4' | 'D1';
 
 export interface MarketTick {
   symbol: string;
@@ -64,6 +64,8 @@ export interface IMarketDataProvider {
 }
 
 export const TIMEFRAME_MS: Record<Timeframe, number> = {
+  M1: 60 * 1000,
+  M5: 5 * 60 * 1000,
   M15: 15 * 60 * 1000,
   H1: 60 * 60 * 1000,
   H4: 4 * 60 * 60 * 1000,

@@ -8,6 +8,7 @@
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "verify:fbs": "tsx src/scripts/verifyFbsConnection.ts",
+    "forensic:window": "tsx src/scripts/forensicCandleWindow.ts",
     "pm2:start": "PM2_HOME=$HOME/.pm2-trade pm2 start ecosystem.config.js && PM2_HOME=$HOME/.pm2-trade pm2 save",
     "pm2:stop": "PM2_HOME=$HOME/.pm2-trade pm2 stop xauusd-telegram-monitor",
     "pm2:restart": "PM2_HOME=$HOME/.pm2-trade pm2 restart xauusd-telegram-monitor",

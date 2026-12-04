@@ -1,6 +1,7 @@
 import { PriceAlert, TriggeredAlert } from '../engine/AlertManager.js';
 import { DecisionValidationResult } from '../engine/decisionValidator.js';
 import { CalendarCheckResult } from '../engine/economicCalendar.js';
+import { ForensicReport } from '../engine/forensicAnalyzer.js';
 import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
 import { LiveAdvisory, MarketOverview } from '../engine/liveAdvisory.js';
@@ -16,6 +17,10 @@ import { IntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
 import { AccountSnapshot, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { formatWibTimestamp } from '../utils/time.js';
+import {
+  formatDualWibMt5Clock,
+  formatDualWibMt5Timestamp,
+} from '../utils/timeNormalizer.js';
 
 export function escapeHtml(text: string): string {
   return text
@@ -35,8 +40,7 @@ export function formatFeedBadgeLine(
 
   const effectiveTs = tickTimestampMs ?? feed.lastTickAtMs ?? nowMs;
   const ageSec = Math.max(0, Math.floor((nowMs - effectiveTs) / 1000));
-  const wibFull = formatWibTimestamp(effectiveTs);
-  const wibTime = wibFull.split(' ')[1] ?? wibFull;
+  const dualClock = formatDualWibMt5Clock(effectiveTs);
 
   const prefix =
     feed.source === 'MOCK'
@@ -50,7 +54,7 @@ export function formatFeedBadgeLine(
         ? ' | ⏸️ <b>MARKET LIBUR</b>'
         : '';
 
-  return `${prefix} | Simbol: <code>${escapeHtml(feed.symbol)}</code> | Update: ${escapeHtml(wibTime)} WIB (${ageSec} detik lalu)${statusSuffix}`;
+  return `${prefix} | Simbol: <code>${escapeHtml(feed.symbol)}</code> | Update: ${escapeHtml(dualClock)} (${ageSec} detik lalu)${statusSuffix}`;
 }
 
 export function formatStartMessage(
@@ -75,6 +79,7 @@ export function formatStartMessage(
     '',
     '<b>Perintah Tersedia:</b>',
     '• /analisa — Analisa 2-Tier + Rapor 4 Syarat &amp; Skor Confluence',
+    '• /forensic [HH:MM-HH:MM] — Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)',
     '• /mode [strict|balanced] — Ganti mode strategi (Strict / Balanced)',
     '• /feed — Cek status koneksi live akun Real FBS, latency &amp; kontrak',
     '• /live on | off — Pantauan harga &amp; saran real-time otomatis',
@@ -311,13 +316,17 @@ function formatDiagnostic4GatesLines(
 ): string[] {
   const icon = (ok: boolean) => (ok ? '✅' : '❌');
 
-  // 1. Kalender Ekonomi (with event name & remaining minutes)
-  let calDetail = 'Aman (tidak ada berita High-Impact USD ±30 menit)';
+  // 1. Kalender Ekonomi (with event name, phase & remaining minutes)
+  let calDetail = 'Aman (tidak ada berita High-Impact USD)';
   if (result.calendar.isBlackout && result.calendar.activeBlackoutEvents.length > 0) {
     const ev = result.calendar.activeBlackoutEvents[0];
     const diffMin = Math.round((ev.timeMs - Date.now()) / 60_000);
     const minStr = diffMin >= 0 ? `dalam ${diffMin} menit` : `${Math.abs(diffMin)} menit lalu`;
-    calDetail = `Blackout (${ev.title}, ${minStr})`;
+    calDetail = `Blackout Fase 1 (${ev.title}, ${minStr}, T-15m..T+5m)`;
+  } else if (result.calendar.isPostNewsWindow && result.calendar.activePostNewsEvents.length > 0) {
+    const ev = result.calendar.activePostNewsEvents[0];
+    const elapsedMin = Math.max(5, Math.round((Date.now() - ev.timeMs) / 60_000));
+    calDetail = `⚡ Post-News Window (${ev.title}, T+${elapsedMin}m)`;
   } else if (result.calendar.todaysHighImpactUsdEvents.length > 0) {
     const nextEv = result.calendar.todaysHighImpactUsdEvents.find((e) => e.timeMs >= Date.now());
     if (nextEv) {
@@ -402,13 +411,19 @@ export function format3StageSignalNotification(
 ): string {
   const side = result.decision === 'SELL' ? 'SELL' : 'BUY';
   const verdictEmoji =
-    result.decisionLabel === 'STRONG BUY'
-      ? '🟢'
-      : result.decisionLabel === 'MODERATE BUY'
-        ? '🟡'
-        : result.decisionLabel === 'STRONG SELL'
-          ? '🔴'
-          : '🟠';
+    result.decisionLabel === 'POST-NEWS MOMENTUM BUY' ||
+    result.decisionLabel === 'POST-NEWS MOMENTUM SELL'
+      ? '⚡'
+      : result.decisionLabel === 'EARLY IMPULSE BUY' ||
+          result.decisionLabel === 'EARLY IMPULSE SELL'
+        ? '🚀'
+        : result.decisionLabel === 'STRONG BUY'
+          ? '🟢'
+          : result.decisionLabel === 'MODERATE BUY'
+            ? '🟡'
+            : result.decisionLabel === 'STRONG SELL'
+              ? '🔴'
+              : '🟠';
   const header = `${verdictEmoji} <b>${result.decisionLabel} — XAU/USD</b>`;
 
   const risk = result.risk;
@@ -432,7 +447,21 @@ export function format3StageSignalNotification(
   if (result.technical.liquiditySweep.confirmed) {
     tierLines.push(`🎯 <b>LIQUIDITY SWEEP CONFIRMED</b> — ${escapeHtml(result.technical.liquiditySweep.detail)}`);
   }
-  if (result.tier === 'TIER_2_INTRADAY') {
+  if (result.tier === 'TIER_2C_POST_NEWS') {
+    tierLines.push(
+      `⚡ <b>POST-NEWS MOMENTUM (M5, RISK ${result.effectiveRiskPercent}%)</b>`
+    );
+    if (result.postNews.eventTitle) {
+      tierLines.push(`   └ <i>Event: ${escapeHtml(result.postNews.eventTitle)} (T+5m..T+30m)</i>`);
+    }
+  } else if (result.tier === 'TIER_2B_EARLY_IMPULSE') {
+    tierLines.push(
+      `🚀 <b>TIER 2B: MOMENTUM EXPANSION (${result.earlyImpulse.timeframe}, RISK ${result.effectiveRiskPercent}%)</b>`
+    );
+    if (result.earlyImpulse.reasons.length > 0) {
+      tierLines.push(`   └ <i>${escapeHtml(result.earlyImpulse.reasons[0])}</i>`);
+    }
+  } else if (result.tier === 'TIER_2_INTRADAY') {
     tierLines.push(`⚡ <b>TIER 2: INTRADAY MOMENTUM (RISK ${result.effectiveRiskPercent}%)</b>`);
     if (result.isCounterTrendD1) {
       tierLines.push(
@@ -475,6 +504,10 @@ export function formatAnalisaMessage(
   }
 
   const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
+  const overextendedLines =
+    result.overextension.isOverextended && result.overextension.banner
+      ? ['', `<b>${escapeHtml(result.overextension.banner)}</b>`]
+      : [];
 
   if (result.decision === 'WAIT_RETEST' && result.retestPlan) {
     const rp = result.retestPlan;
@@ -482,6 +515,7 @@ export function formatAnalisaMessage(
       `⏳ <b>WAIT RETEST (${rp.side} ON PULLBACK)</b>`,
       `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
       ...(badge ? [badge] : []),
+      ...overextendedLines,
       `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
       '',
       `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
@@ -502,6 +536,7 @@ export function formatAnalisaMessage(
     '⚪ <b>WAIT &amp; SEE (BELUM VALID ENTRY)</b>',
     `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
     ...(badge ? [badge] : []),
+    ...overextendedLines,
     `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
     '',
     `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
@@ -512,21 +547,23 @@ export function formatAnalisaMessage(
   ].join('\n');
 }
 
-export function formatNewsMessage(calendar: CalendarCheckResult, nowWib: string): string {
+export function formatNewsMessage(calendar: CalendarCheckResult, nowDualTime: string): string {
   const statusBadge = calendar.isBlackout
-    ? '🔴 <b>STATUS: NEWS_BLACKOUT (±30 Menit Berita High-Impact USD)</b>'
-    : '🟢 <b>STATUS: AMAN (Tidak ada berita High-Impact USD ±30 menit)</b>';
+    ? '🔴 <b>STATUS: NEWS_BLACKOUT (Fase 1: T-15m s/d T+5m Rilis Berita USD)</b>'
+    : calendar.isPostNewsWindow
+      ? '⚡ <b>STATUS: POST-NEWS MOMENTUM WINDOW (Fase 2: T+5m s/d T+30m)</b>'
+      : '🟢 <b>STATUS: AMAN (Tidak berada dalam jendela berita High-Impact USD)</b>';
 
   const eventsList =
     calendar.todaysHighImpactUsdEvents.length === 0
       ? ['• Tidak ada jadwal berita High-Impact USD hari ini (atau kalender sedang mode fallback).']
       : calendar.todaysHighImpactUsdEvents.map(
           (ev) =>
-            `• <b>${escapeHtml(ev.timeWib)}</b> — ${escapeHtml(ev.title)}${ev.forecast ? ` (Est: ${escapeHtml(ev.forecast)})` : ''}`
+            `• <b>${escapeHtml(formatDualWibMt5Timestamp(ev.timeMs))}</b> — ${escapeHtml(ev.title)}${ev.forecast ? ` (Est: ${escapeHtml(ev.forecast)})` : ''}`
         );
 
   return [
-    '<b>📅 KALENDER EKONOMI HIGH-IMPACT USD (WIB)</b>',
+    '<b>📅 KALENDER EKONOMI HIGH-IMPACT USD (WIB / MT5)</b>',
     '',
     statusBadge,
     `• Sumber Data: <code>${escapeHtml(calendar.source)}</code>`,
@@ -534,7 +571,7 @@ export function formatNewsMessage(calendar: CalendarCheckResult, nowWib: string)
     '<b>Jadwal Hari Ini:</b>',
     ...eventsList,
     '',
-    `🕒 Dicek pada: ${escapeHtml(nowWib)}`,
+    `🕒 Dicek pada: ${escapeHtml(nowDualTime)}`,
   ].join('\n');
 }
 
@@ -648,7 +685,7 @@ export function formatNewsBlackoutAlertMessage(params: {
     '',
     `• Berita High-Impact USD: <b>${escapeHtml(params.title)}</b>`,
     `• Jadwal Rilis: <b>${escapeHtml(params.timeWib)}</b>`,
-    '• Status: Sinyal BUY/SELL ditahan sementara (±30 menit sekitar rilis berita).',
+    '• Status: Fase 1 Hard Blackout (T-15m s/d T+5m). Sinyal diblokir hingga T+5m & dievaluasi kondisional pada T+5m–T+30m.',
   ].join('\n');
 }
 
@@ -675,6 +712,77 @@ export function formatWaitRetestAlertMessage(params: {
     `• Zona Entry Ideal (38.2%–61.8%): <b>${params.zoneLow.toFixed(2)} – ${params.zoneHigh.toFixed(2)}</b>`,
     `• Proyeksi SL: <code>${params.stopLoss.toFixed(2)}</code> | TP1 (1:2): <code>${params.takeProfit1.toFixed(2)}</code> | Lot (${params.riskPercent}%): <code>${params.recommendedLot.toFixed(2)}</code>`,
     `• Catatan: ${escapeHtml(params.reason)}`,
+  ].join('\n');
+}
+
+export function formatOverextendedAlertMessage(params: {
+  symbol: string;
+  banner: string;
+  bid: number;
+  ask: number;
+  vwap: number | null;
+  h1Atr14: number;
+}): string {
+  const vwapStr = params.vwap !== null ? params.vwap.toFixed(2) : 'N/A';
+  return [
+    `<b>${escapeHtml(params.banner)}</b>`,
+    `<code>[ANTI-FOMO EXHAUSTION GUARD • ${escapeHtml(params.symbol)}]</code>`,
+    '',
+    `• Bid / Ask: <b>${params.bid.toFixed(2)}</b> / <b>${params.ask.toFixed(2)}</b>`,
+    `• Intraday VWAP: <code>${vwapStr}</code> | ATR(14) H1: <code>$${params.h1Atr14.toFixed(2)}</code>`,
+    '• Tindakan: Sinyal entry baru diblokir otomatis sampai terjadi konsolidasi / pullback sehat.',
+  ].join('\n');
+}
+
+export function formatForensicTelegramMessage(report: ForensicReport): string {
+  if (!report.available) {
+    return [
+      `🔬 <b>FORENSIC CANDLE — ${escapeHtml(report.symbol)}</b>`,
+      `<code>[${escapeHtml(report.dateKey)} • ${escapeHtml(report.windowLabel)}]</code>`,
+      '',
+      `⚠️ ${escapeHtml(report.reason ?? 'Data candle belum tersedia untuk rentang ini.')}`,
+    ].join('\n');
+  }
+
+  const a = report.anatomy;
+  const s = report.structure;
+  const m = report.microstructure;
+  const o = report.optimalMath;
+  const sign = a.netChangeUsd >= 0 ? '+' : '';
+
+  const sweepLine = s.preMidpointSweep.detected
+    ? `✅ Sweep ${escapeHtml(s.preMidpointSweep.sweptLevelLabel ?? '')} (<code>${s.preMidpointSweep.sweptLevelPrice?.toFixed(2) ?? 'N/A'}</code> → ekstrem <code>${s.preMidpointSweep.extremePrice?.toFixed(2) ?? 'N/A'}</code> @ ${escapeHtml(s.preMidpointSweep.timeWib ?? '')})`
+    : '❌ Tidak ada liquidity sweep sebelum midpoint';
+
+  const bosLine = s.breakoutBos.detected
+    ? `✅ BoS tembus <b>${escapeHtml(s.breakoutBos.levelLabel ?? '')}</b> (<code>${s.breakoutBos.levelPrice?.toFixed(2) ?? 'N/A'}</code> → close <code>${s.breakoutBos.breakClosePrice?.toFixed(2) ?? 'N/A'}</code> @ ${escapeHtml(s.breakoutBos.timeWib ?? '')})`
+    : '❌ Belum terdeteksi BoS terhadap Asian H/L, VWAP, atau H1 S/R';
+
+  return [
+    `🔬 <b>BEDAH FORENSIC CANDLE — ${escapeHtml(report.symbol)}</b>`,
+    `<code>[${escapeHtml(report.dateKey)} • ${escapeHtml(report.windowLabel)} • ${report.granularityUsed} (${report.candlesAnalyzed} bars)]</code>`,
+    '',
+    '<b>1. Anatomi Pergerakan:</b>',
+    `• Open: <code>${a.openPrice.toFixed(2)}</code> | Sweep Low: <code>${a.sweepLow.toFixed(2)}</code> (${escapeHtml(a.sweepLowTimeWib)})`,
+    `• High: <code>${a.windowHigh.toFixed(2)}</code> (${escapeHtml(a.windowHighTimeWib)}) | Close: <code>${a.closePrice.toFixed(2)}</code>`,
+    `• Total Range: <b>$${a.totalRangeUsd.toFixed(2)}</b> (${a.totalRangePct.toFixed(2)}%) | Net: <b>${sign}$${a.netChangeUsd.toFixed(2)}</b> (${sign}${a.netChangePct.toFixed(2)}%)`,
+    `• Akselerasi Max: <b>${escapeHtml(a.maxAcceleration.timeWib)}</b> (${a.maxAcceleration.open.toFixed(2)} → ${a.maxAcceleration.close.toFixed(2)}, range $${a.maxAcceleration.rangeUsd.toFixed(2)})`,
+    '',
+    '<b>2. Pemicu Struktur:</b>',
+    `• VWAP: <code>${s.vwapBeforeWindow?.toFixed(2) ?? 'N/A'}</code> | Asian H/L: <code>${s.asianHigh?.toFixed(2) ?? 'N/A'}</code> / <code>${s.asianLow?.toFixed(2) ?? 'N/A'}</code>`,
+    `• ${sweepLine}`,
+    `• ${bosLine}`,
+    '',
+    '<b>3. Mikrostruktur &amp; Volatilitas:</b>',
+    `• Candle / ATR(14) Normal: <b>${m.atrRatio.toFixed(2)}x</b> (ATR ${report.granularityUsed}: $${m.normalTfAtr14.toFixed(2)}, H1: $${m.h1Atr14.toFixed(2)})`,
+    `• Body Efficiency: <b>${(m.bodyEfficiency * 100).toFixed(1)}%</b> | Spike Volume: <b>${m.volumeSpikeRatio.toFixed(2)}x</b> (${m.triggerVolume} vs avg ${m.baselineAvgVolume})`,
+    `• DXY: <b>${escapeHtml(m.dxySummary)}</b>`,
+    `• News (±60m): ${escapeHtml(m.nearbyNews.length > 0 ? m.nearbyNews.join(' | ') : 'Tidak ada High-Impact USD')}`,
+    '',
+    '<b>4. Titik Entry Optimal &amp; Batas Overextended:</b>',
+    `• Entry Awal Valid: <b>${o.side} @ ${o.optimalEntryPrice.toFixed(2)}</b> (${escapeHtml(o.optimalEntryTimeWib ?? 'N/A')})`,
+    `• SL (1x ATR): <code>${o.stopLoss.toFixed(2)}</code> | TP1 (1:${o.rrr.toFixed(1)}): <code>${o.takeProfit1.toFixed(2)}</code> | TP2 (1:3): <code>${o.takeProfit2.toFixed(2)}</code>`,
+    `• Batas Overextended (2.5x ATR H1): <code>${o.overextendedThresholdPrice?.toFixed(2) ?? 'N/A'}</code> → <b>${o.reachedOverextendedInWindow ? '🛑 TERLAMPAUI' : '✅ AMAN'}</b>`,
   ].join('\n');
 }
 

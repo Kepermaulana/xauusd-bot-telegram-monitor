@@ -9,6 +9,7 @@ import { validateTradeRisk } from '../src/engine/riskEngine.js';
 import { StrategyModeStore } from '../src/engine/strategyModeStore.js';
 import { DxyProvider } from '../src/providers/dxyProvider.js';
 import { Candle, MarketTick, TIMEFRAME_MS } from '../src/providers/IMarketDataProvider.js';
+import { TickMicrostructureAnalyzer } from '../src/engine/tickMicrostructureAnalyzer.js';
 
 function makeSwingWave(
   count: number,
@@ -570,6 +571,181 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     // Must NOT fire direct SELL / STRONG SELL without trigger after -61 USD drop
     expect(res.decision).toBe('WAIT_RETEST');
     expect(res.signal).toBeNull();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('enforces Asymmetric 2-Phase News Guard around 20:30 WIB USD release (20:25/20:32 blackout, 20:36 POST-NEWS MOMENTUM 0.5% risk, blocks wide spread & overextended)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-asymmetric-news-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    macroStore.setFedStance('DOVISH');
+
+    // 2026-12-04 20:30:00 WIB = 2026-12-04T13:30:00Z
+    const releaseMs = Date.parse('2026-12-04T13:30:00Z');
+    const calendar = new EconomicCalendarService({
+      injectedEvents: [
+        {
+          id: 'nfp-2030',
+          title: 'Non-Farm Employment Change (NFP)',
+          country: 'USD',
+          impact: 'High',
+          timeMs: releaseMs,
+          timeWib: '2026-12-04 20:30:00 WIB (15:30 MT5)',
+        },
+      ],
+    });
+
+    const d1 = makeSwingWave(50, 3550, 1.5, TIMEFRAME_MS.D1, 8);
+    const h4 = makeSwingWave(60, 3600, 0.7, TIMEFRAME_MS.H4, 5);
+    // H1 ATR ~ 8.0
+    const h1 = makeSwingWave(80, 3610, 0.35, TIMEFRAME_MS.H1, 3.8);
+    const m15Base = Date.parse('2026-12-04T06:00:00Z'); // 13:00 WIB
+    const m15: Candle[] = Array.from({ length: 32 }, (_, i) => ({
+      timeMs: m15Base + i * TIMEFRAME_MS.M15,
+      open: 3638,
+      high: 3641.5,
+      low: 3635.5,
+      close: 3639.0,
+      volume: 500,
+    }));
+
+    // M5 pre-news consolidation (3636..3641) followed by 20:30-20:35 M5 post-news breakout bar closing 3647.5 (Body Efficiency ~ 0.85)
+    const m5Start = releaseMs - 16 * TIMEFRAME_MS.M5;
+    const m5: Candle[] = Array.from({ length: 16 }, (_, i) => ({
+      timeMs: m5Start + i * TIMEFRAME_MS.M5,
+      open: 3638.5,
+      high: 3641.0,
+      low: 3636.5,
+      close: 3639.0,
+      volume: 450,
+    }));
+    m5.push({
+      timeMs: releaseMs, // 20:30-20:35 WIB closed by 20:36 WIB
+      open: 3639.2,
+      high: 3648.0,
+      low: 3638.8,
+      close: 3647.5,
+      volume: 1800,
+    });
+
+    const tickAnalyzer = new TickMicrostructureAnalyzer();
+    const t2036 = releaseMs + 6 * 60_000; // 20:36 WIB
+    for (let i = 0; i < 10; i++) {
+      tickAnalyzer.recordTick({
+        bid: 3647.0 + i * 0.05,
+        ask: 3647.2 + i * 0.05,
+        spreadPoints: 20,
+        timestampMs: t2036 - (10 - i) * 30_000,
+      });
+    }
+
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: calendar,
+      tickAnalyzer,
+      cooldownMinutes: 30,
+    });
+
+    // 1. T-5m (20:25 WIB) -> Hard Blackout
+    const at2025 = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3639.5, ask: 3639.7, spreadPoints: 20, timestampMs: releaseMs - 5 * 60_000 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      m5Candles: m5.slice(0, 16),
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: releaseMs - 5 * 60_000,
+    });
+    expect(at2025.isNewsBlackout).toBe(true);
+    expect(at2025.calendar.status).toBe('NEWS_BLACKOUT');
+    expect(at2025.signal).toBeNull();
+
+    // 2. T+2m (20:32 WIB) -> Hard Blackout
+    const at2032 = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3645.0, ask: 3645.5, spreadPoints: 50, timestampMs: releaseMs + 2 * 60_000 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      m5Candles: m5,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: releaseMs + 2 * 60_000,
+    });
+    expect(at2032.isNewsBlackout).toBe(true);
+    expect(at2032.calendar.status).toBe('NEWS_BLACKOUT');
+    expect(at2032.signal).toBeNull();
+
+    // 3. T+6m (20:36 WIB) with normal spread (20 <= 45), closed M5 breakout & safe extension -> POST-NEWS MOMENTUM BUY (0.5% risk)
+    const at2036Pass = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3647.5, ask: 3647.7, spreadPoints: 20, timestampMs: t2036 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      m5Candles: m5,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: t2036,
+    });
+    expect(at2036Pass.isNewsBlackout).toBe(false);
+    expect(at2036Pass.calendar.status).toBe('POST_NEWS_MOMENTUM');
+    expect(at2036Pass.tier).toBe('TIER_2C_POST_NEWS');
+    expect(at2036Pass.decision).toBe('BUY');
+    expect(at2036Pass.decisionLabel).toBe('POST-NEWS MOMENTUM BUY');
+    expect(at2036Pass.effectiveRiskPercent).toBe(0.5);
+    expect(at2036Pass.signal).not.toBeNull();
+    expect(at2036Pass.timestampWib).toContain('20:36:00 WIB (15:36 MT5)');
+
+    // 4. T+6m (20:36 WIB) with wide spread (55 > 45 pts) -> blocked
+    const at2036WideSpread = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3647.5, ask: 3648.05, spreadPoints: 55, timestampMs: t2036 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      m5Candles: m5,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: t2036,
+    });
+    expect(at2036WideSpread.signal).toBeNull();
+    expect(at2036WideSpread.gate1Calendar.passed).toBe(false);
+
+    // 5. T+6m (20:36 WIB) when already overextended (3696, > 2.2x H1 ATR from VWAP / pre-news) -> blocked as OVEREXTENDED
+    const m5Overext = [...m5.slice(0, 16), { timeMs: releaseMs, open: 3640, high: 3697, low: 3639, close: 3696, volume: 2500 }];
+    const at2036Overext = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3696.0, ask: 3696.2, spreadPoints: 20, timestampMs: t2036 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      m5Candles: m5Overext,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: t2036,
+    });
+    expect(at2036Overext.signal).toBeNull();
+    expect(at2036Overext.overextension.isOverextended).toBe(true);
+    expect(at2036Overext.overextension.banner).toContain('OVEREXTENDED');
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });

@@ -21,6 +21,8 @@ import { createLogger } from '../utils/logger.js';
 const logger = createLogger('MetaApiProvider');
 
 const METAAPI_TIMEFRAME_MAP: Record<Timeframe, string> = {
+  M1: '1m',
+  M5: '5m',
   M15: '15m',
   H1: '1h',
   H4: '4h',
