@@ -8,6 +8,10 @@ import {
   getLatestDefined,
 } from '../indicators/technical.js';
 import { detectH4H1SupportResistance, SRDetectionResult } from '../indicators/srDetector.js';
+import {
+  computeIntradayVwapContext,
+  IntradayVwapContext,
+} from '../indicators/vwapCalculator.js';
 import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
 import { SignalSide } from './TradeSignal.js';
 
@@ -43,12 +47,31 @@ export interface ImpulseDisplacementResult {
   detail: string;
 }
 
+export interface LiquiditySweepResult {
+  confirmed: boolean;
+  side: SignalSide | null;
+  sweptLevel: number | null;
+  penetrationUsd: number;
+  detail: string;
+}
+
+export interface VolatilityRegimeResult {
+  atr14: number;
+  atrSma50: number | null;
+  ratio: number | null;
+  isDeadMarket: boolean;
+  detail: string;
+}
+
 export interface TechnicalAnalysisResult {
   d1Structure: MarketStructureResult;
   h4Structure: MarketStructureResult;
   h1Structure: MarketStructureResult;
   overallStructure: OverallStructureStatus;
   sr: SRDetectionResult;
+  vwapContext: IntradayVwapContext;
+  liquiditySweep: LiquiditySweepResult;
+  volatilityRegime: VolatilityRegimeResult;
   distanceToSupportUsd: number | null;
   distanceToResistanceUsd: number | null;
   atr14: number;
@@ -311,6 +334,160 @@ function detectImpulseDisplacement(
 }
 
 /**
+ * Evaluates whether ATR(14) M15 has fallen below 0.70 * SMA(ATR(14), 50) (dead/low-liquidity market).
+ */
+export function evaluateVolatilityRegime(
+  atrSeries: (number | null)[],
+  currentAtr14: number
+): VolatilityRegimeResult {
+  const period = STRATEGY_CONFIG.conviction.volatilityRegimeAtrSmaPeriod;
+  const minRatio = STRATEGY_CONFIG.conviction.minAtrRegimeRatio;
+  const valid = atrSeries.filter((v): v is number => v !== null && Number.isFinite(v));
+
+  if (valid.length < period) {
+    return {
+      atr14: currentAtr14,
+      atrSma50: null,
+      ratio: null,
+      isDeadMarket: false,
+      detail: 'Normal (histori ATR < 50 bar)',
+    };
+  }
+
+  const recent = valid.slice(-period);
+  const atrSma50 = roundPrice(recent.reduce((sum, v) => sum + v, 0) / recent.length, 2);
+  const ratio = atrSma50 > 0 ? roundPrice(currentAtr14 / atrSma50, 2) : 1;
+  const isDeadMarket = atrSma50 > 0 && currentAtr14 < minRatio * atrSma50;
+
+  return {
+    atr14: currentAtr14,
+    atrSma50,
+    ratio,
+    isDeadMarket,
+    detail: isDeadMarket
+      ? `Pasar terlalu sepi: ATR(14) $${currentAtr14.toFixed(2)} < ${minRatio}x SMA50 ATR ($${atrSma50.toFixed(2)})`
+      : `Volatilitas sehat (ATR/SMA50 = ${ratio.toFixed(2)}x)`,
+  };
+}
+
+/**
+ * Validates candle conviction ratios:
+ * - Impulsive patterns (Engulfing / Marubozu): body / range >= 0.55
+ * - Reversal pin bars (Hammer / Shooting Star / Pin Bar): dominant wick / range >= 0.60
+ */
+export function evaluateCandleConviction(
+  prev: Candle | null,
+  current: Candle | null
+): { bullishPattern: string | null; bearishPattern: string | null } {
+  if (!prev || !current) {
+    return { bullishPattern: null, bearishPattern: null };
+  }
+
+  const range = current.high - current.low;
+  if (range <= 0) {
+    return { bullishPattern: null, bearishPattern: null };
+  }
+
+  const body = Math.abs(current.close - current.open);
+  const bodyRatio = body / range;
+  const bodyLow = Math.min(current.open, current.close);
+  const bodyHigh = Math.max(current.open, current.close);
+  const upperWickRatio = (current.high - bodyHigh) / range;
+  const lowerWickRatio = (bodyLow - current.low) / range;
+
+  const pa = detectPriceAction(prev, current);
+  const minBody = STRATEGY_CONFIG.conviction.minImpulsiveBodyRatio;
+  const minWick = STRATEGY_CONFIG.conviction.minPinBarDominantWickRatio;
+
+  const isBullMarubozu =
+    current.close > current.open && bodyRatio >= 0.7 && upperWickRatio <= 0.15 && lowerWickRatio <= 0.15;
+  const isBearMarubozu =
+    current.close < current.open && bodyRatio >= 0.7 && upperWickRatio <= 0.15 && lowerWickRatio <= 0.15;
+
+  let bullishPattern: string | null = null;
+  if (pa.bullishEngulfing && bodyRatio >= minBody) {
+    bullishPattern = describeBullishPattern(pa);
+  } else if ((pa.hammer || pa.bullishPinBar) && lowerWickRatio >= minWick) {
+    bullishPattern = describeBullishPattern(pa);
+  } else if (isBullMarubozu && bodyRatio >= minBody) {
+    bullishPattern = 'Bullish Marubozu';
+  }
+
+  let bearishPattern: string | null = null;
+  if (pa.bearishEngulfing && bodyRatio >= minBody) {
+    bearishPattern = describeBearishPattern(pa);
+  } else if ((pa.shootingStar || pa.bearishPinBar) && upperWickRatio >= minWick) {
+    bearishPattern = describeBearishPattern(pa);
+  } else if (isBearMarubozu && bodyRatio >= minBody) {
+    bearishPattern = 'Bearish Marubozu';
+  }
+
+  return { bullishPattern, bearishPattern };
+}
+
+/**
+ * Detects institutional stop-hunt / Liquidity Sweep against key Support/Resistance, PDH/PDL,
+ * or Asian Session High/Low levels within 0.15 - 0.65 * ATR(14) penetration.
+ */
+export function detectLiquiditySweep(params: {
+  candles: Candle[];
+  atr14: number;
+  supportLevels: number[];
+  resistanceLevels: number[];
+}): LiquiditySweepResult {
+  const { candles, atr14, supportLevels, resistanceLevels } = params;
+  const empty: LiquiditySweepResult = {
+    confirmed: false,
+    side: null,
+    sweptLevel: null,
+    penetrationUsd: 0,
+    detail: 'Belum ada Liquidity Sweep',
+  };
+
+  if (candles.length === 0 || atr14 <= 0) {
+    return empty;
+  }
+
+  const minPen = atr14 * STRATEGY_CONFIG.liquiditySweep.minSweepAtrMultiplier;
+  const maxPen = atr14 * STRATEGY_CONFIG.liquiditySweep.maxSweepAtrMultiplier;
+  const latest = candles[candles.length - 1];
+  const prev = candles.length >= 2 ? candles[candles.length - 2] : null;
+  const probeCandles = prev ? [latest, prev] : [latest];
+
+  for (const c of probeCandles) {
+    for (const lvl of supportLevels) {
+      const penetration = lvl - c.low;
+      if (penetration >= minPen && penetration <= maxPen && c.close > lvl && latest.close > lvl) {
+        const penUsd = roundPrice(penetration, 2);
+        return {
+          confirmed: true,
+          side: 'BUY',
+          sweptLevel: lvl,
+          penetrationUsd: penUsd,
+          detail: `Bullish Liquidity Sweep di bawah ${lvl.toFixed(2)} (-$${penUsd.toFixed(2)}) & tutup kembali di atas level`,
+        };
+      }
+    }
+
+    for (const lvl of resistanceLevels) {
+      const penetration = c.high - lvl;
+      if (penetration >= minPen && penetration <= maxPen && c.close < lvl && latest.close < lvl) {
+        const penUsd = roundPrice(penetration, 2);
+        return {
+          confirmed: true,
+          side: 'SELL',
+          sweptLevel: lvl,
+          penetrationUsd: penUsd,
+          detail: `Bearish Liquidity Sweep di atas ${lvl.toFixed(2)} (+$${penUsd.toFixed(2)}) & tutup kembali di bawah level`,
+        };
+      }
+    }
+  }
+
+  return empty;
+}
+
+/**
  * Runs Stage 1 Technical Analysis strictly on closed candles (anti-repainting),
  * supporting both Tier 1 Swing (D1+H4) and Tier 2 Intraday Momentum (H4+H1 / BoS / Impulse).
  */
@@ -344,6 +521,7 @@ export function analyzeTechnicalStage(params: {
     getLatestDefined(m15AtrSeries) ?? getLatestDefined(h1AtrSeries) ?? 2.0,
     2
   );
+  const volatilityRegime = evaluateVolatilityRegime(m15AtrSeries, atr14);
 
   const m15Last = closedM15[closedM15.length - 1] ?? null;
   const m15Prev = closedM15[closedM15.length - 2] ?? null;
@@ -356,6 +534,33 @@ export function analyzeTechnicalStage(params: {
     referencePrice: params.currentPrice,
     atr14,
     probeCandle: m15Last,
+  });
+
+  const vwapContext = computeIntradayVwapContext({
+    m15Candles: params.m15Candles,
+    d1Candles: params.d1Candles,
+    currentPrice: params.currentPrice,
+  });
+
+  const sweepSupports = Array.from(
+    new Set(
+      [...sr.supports, vwapContext.pdl, vwapContext.asianLow].filter(
+        (v): v is number => v !== null
+      )
+    )
+  );
+  const sweepResistances = Array.from(
+    new Set(
+      [...sr.resistances, vwapContext.pdh, vwapContext.asianHigh].filter(
+        (v): v is number => v !== null
+      )
+    )
+  );
+  const liquiditySweep = detectLiquiditySweep({
+    candles: closedM15.slice(-2),
+    atr14,
+    supportLevels: sweepSupports,
+    resistanceLevels: sweepResistances,
   });
 
   const distanceToSupportUsd =
@@ -379,15 +584,11 @@ export function analyzeTechnicalStage(params: {
     m15RsiSeries.length >= 2 ? m15RsiSeries[m15RsiSeries.length - 2] : null;
   const h1Rsi14 = roundPrice(getLatestDefined(h1RsiSeries) ?? 50, 1);
 
-  const m15Pa = m15Prev && m15Last ? detectPriceAction(m15Prev, m15Last) : null;
-  const h1Pa = h1Prev && h1Last ? detectPriceAction(h1Prev, h1Last) : null;
+  const m15Conviction = evaluateCandleConviction(m15Prev, m15Last);
+  const h1Conviction = evaluateCandleConviction(h1Prev, h1Last);
 
-  const bullishPattern =
-    (m15Pa ? describeBullishPattern(m15Pa) : null) ??
-    (h1Pa ? describeBullishPattern(h1Pa) : null);
-  const bearishPattern =
-    (m15Pa ? describeBearishPattern(m15Pa) : null) ??
-    (h1Pa ? describeBearishPattern(h1Pa) : null);
+  const bullishPattern = m15Conviction.bullishPattern ?? h1Conviction.bullishPattern;
+  const bearishPattern = m15Conviction.bearishPattern ?? h1Conviction.bearishPattern;
 
   const rsiBuyValid = isRsiValidForBuy(m15Rsi14, prevM15Rsi);
   const rsiSellValid = isRsiValidForSell(m15Rsi14, prevM15Rsi);
@@ -425,7 +626,7 @@ export function analyzeTechnicalStage(params: {
       reasons.push(`RSI(14) ${m15Rsi14} valid BUY`);
     }
 
-    if (sr.isAtSupport && bullishPattern && rsiBuyValid) {
+    if (!volatilityRegime.isDeadMarket && sr.isAtSupport && bullishPattern && rsiBuyValid) {
       candidateSide = 'BUY';
     }
   } else if (overallStructure === 'DOWNTREND') {
@@ -452,34 +653,42 @@ export function analyzeTechnicalStage(params: {
       reasons.push(`RSI(14) ${m15Rsi14} valid SELL`);
     }
 
-    if (sr.isAtResistance && bearishPattern && rsiSellValid) {
+    if (!volatilityRegime.isDeadMarket && sr.isAtResistance && bearishPattern && rsiSellValid) {
       candidateSide = 'SELL';
     }
   }
 
-  // Tier 2 Intraday Momentum Direction (used by Balanced mode when D1 conflicts or impulse triggers)
+  if (volatilityRegime.isDeadMarket) {
+    failedReasons.unshift(volatilityRegime.detail);
+  }
+
+  // Tier 2 Intraday Momentum Direction (used by Balanced mode when D1 conflicts or impulse/sweep triggers)
   let tier2Direction: SignalSide | null = null;
   const tier2Reasons: string[] = [];
 
   const h4H1Bearish = h4Structure.trend === 'DOWNTREND' && h1Structure.trend === 'DOWNTREND';
   const h1BosBearish = h1Structure.trend === 'DOWNTREND' && m15Bos.direction === 'SELL';
   const sharpBearish = impulse.side === 'SELL' && impulse.isSharpRejection;
+  const sweepBearish = liquiditySweep.confirmed && liquiditySweep.side === 'SELL' && Boolean(bearishPattern);
 
   const h4H1Bullish = h4Structure.trend === 'UPTREND' && h1Structure.trend === 'UPTREND';
   const h1BosBullish = h1Structure.trend === 'UPTREND' && m15Bos.direction === 'BUY';
   const sharpBullish = impulse.side === 'BUY' && impulse.isSharpRejection;
+  const sweepBullish = liquiditySweep.confirmed && liquiditySweep.side === 'BUY' && Boolean(bullishPattern);
 
-  if (h4H1Bearish || h1BosBearish || sharpBearish) {
+  if (!volatilityRegime.isDeadMarket && (h4H1Bearish || h1BosBearish || sharpBearish || sweepBearish)) {
     tier2Direction = 'SELL';
     if (h4H1Bearish) tier2Reasons.push('H4 & H1 searah DOWNTREND');
     if (h1BosBearish) tier2Reasons.push(m15Bos.detail);
     if (sharpBearish) tier2Reasons.push(impulse.detail);
+    if (sweepBearish) tier2Reasons.push(liquiditySweep.detail);
     if (bearishPattern) tier2Reasons.push(`Pola ${bearishPattern}`);
-  } else if (h4H1Bullish || h1BosBullish || sharpBullish) {
+  } else if (!volatilityRegime.isDeadMarket && (h4H1Bullish || h1BosBullish || sharpBullish || sweepBullish)) {
     tier2Direction = 'BUY';
     if (h4H1Bullish) tier2Reasons.push('H4 & H1 searah UPTREND');
     if (h1BosBullish) tier2Reasons.push(m15Bos.detail);
     if (sharpBullish) tier2Reasons.push(impulse.detail);
+    if (sweepBullish) tier2Reasons.push(liquiditySweep.detail);
     if (bullishPattern) tier2Reasons.push(`Pola ${bullishPattern}`);
   }
 
@@ -494,6 +703,9 @@ export function analyzeTechnicalStage(params: {
     h1Structure,
     overallStructure,
     sr,
+    vwapContext,
+    liquiditySweep,
+    volatilityRegime,
     distanceToSupportUsd,
     distanceToResistanceUsd,
     atr14,

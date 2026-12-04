@@ -12,6 +12,7 @@ import { EconomicCalendarService } from './engine/economicCalendar.js';
 import { buildLiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
+import { TickMicrostructureAnalyzer } from './engine/tickMicrostructureAnalyzer.js';
 import { SignalDispatcher } from './engine/TradeSignal.js';
 import { ReadOnlyNoOpExecutor } from './execution/ReadOnlyNoOpExecutor.js';
 import { createMarketDataProvider } from './providers/createMarketDataProvider.js';
@@ -51,12 +52,14 @@ async function bootstrap(): Promise<void> {
     feedUrl: config.economicCalendarUrl,
     blackoutMinutes: config.newsBlackoutMinutes,
   });
+  const tickAnalyzer = new TickMicrostructureAnalyzer();
   const decisionValidator = new DecisionValidator({
     dxyProvider,
     macroStore,
     calendarService,
     strategyModeStore,
     stateStore,
+    tickAnalyzer,
     cooldownMinutes: config.signalCooldownMinutes,
   });
   const dispatcher = new SignalDispatcher();
@@ -71,6 +74,7 @@ async function bootstrap(): Promise<void> {
     config,
     provider,
     feedMonitor,
+    tickAnalyzer,
   });
 
   const bot = new TelegramTradingBot({

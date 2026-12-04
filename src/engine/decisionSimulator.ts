@@ -5,6 +5,7 @@ import { DecisionValidationResult } from './decisionValidator.js';
 import { evaluateFundamental } from './fundamentalAnalyzer.js';
 import { MacroContextStore } from './macroContextStore.js';
 import { validateTradeRisk } from './riskEngine.js';
+import { evaluateTradingSession } from './sessionFilter.js';
 import { StrategyMode } from './strategyModeStore.js';
 import { TradeSignal } from './TradeSignal.js';
 
@@ -125,6 +126,30 @@ export async function createSimulated3StageDecision(params: {
         isAtSupport: true,
         isAtResistance: false,
       },
+      vwapContext: {
+        vwap: roundPrice(params.tick.bid - 2.4, 2),
+        distanceFromVwapUsd: 2.4,
+        pricePosition: 'ABOVE',
+        pdh: roundPrice(params.tick.bid + 15.0, 2),
+        pdl: roundPrice(params.tick.bid - 12.0, 2),
+        asianHigh: roundPrice(params.tick.bid + 6.0, 2),
+        asianLow: roundPrice(params.tick.bid - 5.0, 2),
+        candlesUsedForVwap: 24,
+      },
+      liquiditySweep: {
+        confirmed: true,
+        side: 'BUY',
+        sweptLevel: support,
+        penetrationUsd: roundPrice(atr * 0.3, 2),
+        detail: `Bullish Liquidity Sweep di bawah ${support.toFixed(2)}`,
+      },
+      volatilityRegime: {
+        atr14: atr,
+        atrSma50: atr,
+        ratio: 1.0,
+        isDeadMarket: false,
+        detail: 'Volatilitas sehat (1.00x)',
+      },
       distanceToSupportUsd: roundPrice(params.tick.bid - support, 2),
       distanceToResistanceUsd: roundPrice(resistance - params.tick.bid, 2),
       atr14: atr,
@@ -159,6 +184,27 @@ export async function createSimulated3StageDecision(params: {
       activeBlackoutEvents: [],
       todaysHighImpactUsdEvents: [],
       source: 'injected',
+    },
+    session: evaluateTradingSession(nowMs),
+    tickMicrostructure: {
+      sampleCount: 30,
+      ticksLast60s: 14,
+      ticksPerMinute60s: 14,
+      baselineTicksPerMinute: 10,
+      velocityRatio: 1.4,
+      velocityLabel: 'Aktif',
+      netTickPressure: 0.35,
+      pressureLabel: 'Bullish',
+      currentSpreadPoints: params.tick.spreadPoints,
+      medianSpreadPoints: params.tick.spreadPoints,
+      isSpreadAnomaly: false,
+      spreadAnomalyReason: null,
+    },
+    vwapEvaluation: {
+      bonusPoints: 4,
+      penaltyPoints: 0,
+      blockedByOpposingDayLevel: false,
+      reason: 'Lokasi BUY optimal: Above VWAP',
     },
     risk,
     signal,

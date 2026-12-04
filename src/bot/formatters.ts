@@ -4,8 +4,11 @@ import { CalendarCheckResult } from '../engine/economicCalendar.js';
 import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
 import { LiveAdvisory, MarketOverview } from '../engine/liveAdvisory.js';
+import { SessionEvaluation } from '../engine/sessionFilter.js';
 import { StrategyMode } from '../engine/strategyModeStore.js';
+import { TickMicrostructureSnapshot } from '../engine/tickMicrostructureAnalyzer.js';
 import { TradeSignal } from '../engine/TradeSignal.js';
+import { IntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
 import { AccountSnapshot, roundPrice } from '../providers/IMarketDataProvider.js';
 import { formatWibTimestamp } from '../utils/time.js';
@@ -83,10 +86,31 @@ export function formatStartMessage(
   ].join('\n');
 }
 
+function formatVwapLine(vwapContext: IntradayVwapContext): string {
+  const vwapStr =
+    vwapContext.vwap !== null && vwapContext.distanceFromVwapUsd !== null
+      ? `${vwapContext.distanceFromVwapUsd >= 0 ? '+' : '-'}$${Math.abs(vwapContext.distanceFromVwapUsd).toFixed(2)} (${vwapContext.pricePosition === 'ABOVE' ? 'Above VWAP' : 'Below VWAP'} @ ${vwapContext.vwap.toFixed(2)})`
+      : 'N/A';
+  const pdhStr = vwapContext.pdh !== null ? vwapContext.pdh.toFixed(2) : 'N/A';
+  const pdlStr = vwapContext.pdl !== null ? vwapContext.pdl.toFixed(2) : 'N/A';
+  return `Harga vs VWAP: <b>${vwapStr}</b> | PDH: <code>${pdhStr}</code> | PDL: <code>${pdlStr}</code>`;
+}
+
+function formatTickMicroLine(micro: TickMicrostructureSnapshot): string {
+  const pressSign = micro.netTickPressure >= 0 ? '+' : '';
+  const medianStr = micro.medianSpreadPoints > 0 ? `${micro.medianSpreadPoints} pts` : 'N/A';
+  return `Tick Speed: <b>${micro.velocityRatio.toFixed(2)}x (${micro.velocityLabel})</b> | Tick Pressure: <b>${pressSign}${micro.netTickPressure.toFixed(2)} (${micro.pressureLabel})</b> | Spread: <b>${micro.currentSpreadPoints} pts</b> (Median: ${medianStr})`;
+}
+
 export function formatPriceMessage(
   overview: MarketOverview,
   feed?: FeedHealthSnapshot,
-  tickTimestampMs?: number
+  tickTimestampMs?: number,
+  liveContext?: {
+    session?: SessionEvaluation;
+    vwapContext?: IntradayVwapContext;
+    tickMicrostructure?: TickMicrostructureSnapshot;
+  }
 ): string {
   const dailyStr =
     overview.dailyChangePercent !== undefined
@@ -101,6 +125,18 @@ export function formatPriceMessage(
         : '🟡';
 
   const badge = formatFeedBadgeLine(feed, tickTimestampMs);
+  const quantLines: string[] = [];
+  if (liveContext?.session) {
+    quantLines.push(
+      `• Sesi Aktif: <b>${escapeHtml(liveContext.session.displayLabel)} (${escapeHtml(liveContext.session.wibClock)})</b>`
+    );
+  }
+  if (liveContext?.vwapContext) {
+    quantLines.push(`• ${formatVwapLine(liveContext.vwapContext)}`);
+  }
+  if (liveContext?.tickMicrostructure) {
+    quantLines.push(`• ${formatTickMicroLine(liveContext.tickMicrostructure)}`);
+  }
 
   return [
     `<b>📊 LIVE MARKET — XAU/USD (${escapeHtml(overview.symbol)})</b>`,
@@ -109,6 +145,7 @@ export function formatPriceMessage(
     `• Bid / Ask: <b>${overview.bid.toFixed(2)}</b> / <b>${overview.ask.toFixed(2)}</b>`,
     `• Spread: <b>${overview.spreadPoints} pts</b>`,
     `• Perubahan Hari Ini: <b>${dailyStr}</b>`,
+    ...quantLines,
     '',
     `• Trend H4: <b>${overview.h4Trend}</b> (EMA 50 vs 200)`,
     `• Trend H1: <b>${overview.h1Trend}</b> (EMA 50 vs 200)`,
@@ -310,6 +347,9 @@ function formatDiagnostic4GatesLines(
     : result.technical.m15Bos.direction
       ? result.technical.m15Bos.detail
       : 'Normal';
+  const sweepLine = result.technical.liquiditySweep.confirmed
+    ? `🎯 <b>LIQUIDITY SWEEP CONFIRMED</b> (${escapeHtml(result.technical.liquiditySweep.detail)})`
+    : `• Liquidity Sweep: Tidak ada`;
 
   // 4. Risk & Spread
   const rrrStr = result.risk ? `1:${result.risk.rrr.toFixed(2)}` : 'N/A';
@@ -317,15 +357,16 @@ function formatDiagnostic4GatesLines(
 
   return [
     '<b>📋 Rapor Diagnostik 4 Syarat:</b>',
-    `${icon(result.gate1Calendar.passed)} <b>1. Kalender Ekonomi:</b> ${escapeHtml(calDetail)}`,
+    `${icon(result.gate1Calendar.passed)} <b>1. Kalender &amp; Sesi:</b> ${escapeHtml(result.session.displayLabel)} (${escapeHtml(result.session.wibClock)}) | ${escapeHtml(calDetail)}`,
     `${icon(result.gate2TrendAndMacro.passed)} <b>2. Tren &amp; Fundamental:</b> ${escapeHtml(trendFundLine)}`,
     `   └ <i>${escapeHtml(result.gate2TrendAndMacro.detail)}</i>`,
     `${icon(result.gate3EntryPoint.passed)} <b>3. Konfirmasi M15/H1:</b>`,
-    `   • Support: <code>${escapeHtml(supDist)}</code>`,
-    `   • Resistance: <code>${escapeHtml(resDist)}</code>`,
+    `   • ${formatVwapLine(result.technical.vwapContext)}`,
+    `   • Support: <code>${escapeHtml(supDist)}</code> | Resistance: <code>${escapeHtml(resDist)}</code>`,
     `   • Pola Candle: <b>${escapeHtml(candleDesc)}</b> | RSI(14): <b>${result.technical.m15Rsi14.toFixed(1)}</b>`,
-    `   • Impulse / BoS: ${escapeHtml(impulseOrBos)}`,
-    `${icon(result.gate4Risk.passed)} <b>4. Risk &amp; Spread:</b> Spread <b>${result.tick.spreadPoints} pts</b> (Max ${maxSpreadPoints}) | Estimasi RRR: <b>${rrrStr}</b> (${minRrrLabel})`,
+    `   • Impulse / BoS: ${escapeHtml(impulseOrBos)} | ${sweepLine}`,
+    `   • ${formatTickMicroLine(result.tickMicrostructure)}`,
+    `${icon(result.gate4Risk.passed)} <b>4. Risk &amp; Spread:</b> Spread <b>${result.tick.spreadPoints} pts</b> (Max ${maxSpreadPoints}, Median ${result.tickMicrostructure.medianSpreadPoints} pts) | Estimasi RRR: <b>${rrrStr}</b> (${minRrrLabel})`,
   ];
 }
 
@@ -378,7 +419,14 @@ export function format3StageSignalNotification(
   const rrr = risk?.rrr ?? 2.0;
 
   const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
-  const tierLines: string[] = [];
+  const tierLines: string[] = [
+    `🕒 Sesi Aktif: <b>${escapeHtml(result.session.displayLabel)} (${escapeHtml(result.session.wibClock)})</b>`,
+    `📊 ${formatVwapLine(result.technical.vwapContext)}`,
+    `⚡ ${formatTickMicroLine(result.tickMicrostructure)}`,
+  ];
+  if (result.technical.liquiditySweep.confirmed) {
+    tierLines.push(`🎯 <b>LIQUIDITY SWEEP CONFIRMED</b> — ${escapeHtml(result.technical.liquiditySweep.detail)}`);
+  }
   if (result.tier === 'TIER_2_INTRADAY') {
     tierLines.push(`⚡ <b>TIER 2: INTRADAY MOMENTUM (RISK ${result.effectiveRiskPercent}%)</b>`);
     if (result.isCounterTrendD1) {

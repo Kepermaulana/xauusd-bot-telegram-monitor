@@ -10,9 +10,11 @@ import { evaluateFundamental } from '../engine/fundamentalAnalyzer.js';
 import { buildLiveAdvisory, buildMarketOverview, LiveAdvisory } from '../engine/liveAdvisory.js';
 import { FedStance, MacroContextStore, SafeHavenRisk } from '../engine/macroContextStore.js';
 import { calculateLotSize } from '../engine/RiskCalculator.js';
+import { evaluateTradingSession } from '../engine/sessionFilter.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
 import { SignalDispatcher, TradeSignal } from '../engine/TradeSignal.js';
 import { calculateATR, detectSupportResistance, getLatestDefined } from '../indicators/technical.js';
+import { computeIntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import { FeedHealthMonitor } from '../providers/feedHealthMonitor.js';
 import { IMarketDataProvider, Timeframe } from '../providers/IMarketDataProvider.js';
@@ -867,10 +869,21 @@ export class TelegramTradingBot {
 
   private async handlePrice(ctx: Context): Promise<void> {
     try {
-      const { tick, m15, h1, h4 } = await this.snapshotService.fetchPriceSnapshot();
+      const { tick, m15, h1, h4, d1, tickMicrostructure } =
+        await this.snapshotService.fetchPriceSnapshot();
       const overview = buildMarketOverview(tick, m15, h1, h4);
+      const session = evaluateTradingSession(tick.timestampMs);
+      const vwapContext = computeIntradayVwapContext({
+        m15Candles: m15,
+        d1Candles: d1,
+        currentPrice: tick.bid,
+      });
       await ctx.reply(
-        formatPriceMessage(overview, this.feedMonitor.getSnapshot(), tick.timestampMs),
+        formatPriceMessage(overview, this.feedMonitor.getSnapshot(), tick.timestampMs, {
+          session,
+          vwapContext,
+          tickMicrostructure,
+        }),
         {
           parse_mode: 'HTML',
           reply_markup: buildPriceKeyboard(this.config.mt5WebTerminalUrl),

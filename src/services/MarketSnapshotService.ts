@@ -1,4 +1,8 @@
 import { AppConfig } from '../config/env.js';
+import {
+  TickMicrostructureAnalyzer,
+  TickMicrostructureSnapshot,
+} from '../engine/tickMicrostructureAnalyzer.js';
 import { FeedHealthMonitor } from '../providers/feedHealthMonitor.js';
 import {
   AccountSnapshot,
@@ -33,15 +37,29 @@ export class MarketSnapshotService {
   private readonly config: AppConfig;
   private readonly provider: IMarketDataProvider;
   private readonly feedMonitor: FeedHealthMonitor;
+  private readonly tickAnalyzer: TickMicrostructureAnalyzer;
 
   constructor(params: {
     config: AppConfig;
     provider: IMarketDataProvider;
     feedMonitor: FeedHealthMonitor;
+    tickAnalyzer?: TickMicrostructureAnalyzer;
   }) {
     this.config = params.config;
     this.provider = params.provider;
     this.feedMonitor = params.feedMonitor;
+    this.tickAnalyzer = params.tickAnalyzer ?? new TickMicrostructureAnalyzer();
+  }
+
+  public getTickMicrostructureSnapshot(
+    fallbackSpreadPoints?: number,
+    nowMs?: number
+  ): TickMicrostructureSnapshot {
+    return this.tickAnalyzer.analyze({
+      maxSpreadPoints: this.config.maxSpreadPoints,
+      fallbackSpreadPoints,
+      nowMs,
+    });
   }
 
   public getBrokerSpec(): SymbolSpecification {
@@ -57,6 +75,7 @@ export class MarketSnapshotService {
     try {
       const tick = await this.provider.getTick();
       const spec = this.getBrokerSpec();
+      this.tickAnalyzer.recordTick(tick);
       this.feedMonitor.recordTick({
         timestampMs: tick.timestampMs,
         symbol: tick.symbol,
@@ -102,14 +121,24 @@ export class MarketSnapshotService {
     m15: Candle[];
     h1: Candle[];
     h4: Candle[];
+    d1: Candle[];
+    tickMicrostructure: TickMicrostructureSnapshot;
   }> {
-    const [tick, m15, h1, h4] = await Promise.all([
+    const [tick, m15, h1, h4, d1] = await Promise.all([
       this.fetchTrackedTick(),
       this.provider.getCandles('M15', 220),
       this.provider.getCandles('H1', 220),
       this.provider.getCandles('H4', 220),
+      this.provider.getCandles('D1', 30).catch(() => []),
     ]);
-    return { tick, m15, h1, h4 };
+    return {
+      tick,
+      m15,
+      h1,
+      h4,
+      d1,
+      tickMicrostructure: this.getTickMicrostructureSnapshot(tick.spreadPoints, tick.timestampMs),
+    };
   }
 
   public async fetchChartSnapshot(timeframe: Timeframe): Promise<{

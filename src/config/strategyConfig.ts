@@ -72,4 +72,37 @@ export const STRATEGY_CONFIG = {
     quickChartTimeoutMs: 8000,
     quickChartDisplayCandles: 55,
   },
+  tickMicrostructure: {
+    maxBufferSize: 300,
+    recentWindowMs: 60_000,
+    baselineWindowMs: 15 * 60_000,
+    minSamplesForSpreadAnomaly: 5,
+    spreadAnomalyMedianMultiplier: 1.8,
+    activeVelocityRatio: 1.2,
+    bullishPressureThreshold: 0.2,
+    bearishPressureThreshold: -0.2,
+    opposingPressureThreshold: 0.45,
+    microConfirmationBonusPoints: 5,
+  },
+  sessions: {
+    asianBalancedScoreMin: 70,
+    asianStrictScoreMin: 82,
+    lateNyPenaltyPoints: 5,
+  },
+  vwap: {
+    opposingDayLevelAtrMultiplier: 0.5,
+    vwapBonusPoints: 4,
+    opposingDayLevelPenaltyPoints: 20,
+  },
+  liquiditySweep: {
+    minSweepAtrMultiplier: 0.15,
+    maxSweepAtrMultiplier: 0.65,
+    sweepBonusPoints: 10,
+  },
+  conviction: {
+    volatilityRegimeAtrSmaPeriod: 50,
+    minAtrRegimeRatio: 0.7,
+    minImpulsiveBodyRatio: 0.55,
+    minPinBarDominantWickRatio: 0.6,
+  },
 } as const;

@@ -3,6 +3,10 @@ import {
   formatWaitRetestAlertMessage,
 } from '../bot/formatters.js';
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
+import {
+  evaluateVwapLocation,
+  VwapLocationEvaluation,
+} from '../indicators/vwapCalculator.js';
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
@@ -12,8 +16,18 @@ import { evaluateFundamental, FundamentalAnalysisResult } from './fundamentalAna
 import { MacroContextStore } from './macroContextStore.js';
 import { calculateLotSize } from './RiskCalculator.js';
 import { RiskValidationResult, validateTradeRisk } from './riskEngine.js';
+import {
+  evaluateTradingSession,
+  getRequiredScoreForSession,
+  SessionEvaluation,
+} from './sessionFilter.js';
 import { StrategyMode, StrategyModeStore } from './strategyModeStore.js';
 import { analyzeTechnicalStage, TechnicalAnalysisResult } from './technicalAnalyzer.js';
+import {
+  TickDirectionCheck,
+  TickMicrostructureAnalyzer,
+  TickMicrostructureSnapshot,
+} from './tickMicrostructureAnalyzer.js';
 import { SignalSide, TradeSignal } from './TradeSignal.js';
 
 export type DecisionVerdict = 'BUY' | 'SELL' | 'WAIT_RETEST' | 'WAIT_AND_SEE';
@@ -72,6 +86,9 @@ export interface DecisionValidationResult {
   technical: TechnicalAnalysisResult;
   fundamental: FundamentalAnalysisResult;
   calendar: CalendarCheckResult;
+  session: SessionEvaluation;
+  tickMicrostructure: TickMicrostructureSnapshot;
+  vwapEvaluation: VwapLocationEvaluation | null;
   risk: RiskValidationResult | null;
   signal: TradeSignal | null;
   isNewsBlackout: boolean;
@@ -94,6 +111,7 @@ export interface DecisionInput {
   maxLot?: number;
   lotStep?: number;
   strategyMode?: StrategyMode;
+  tickMicrostructure?: TickMicrostructureSnapshot;
   nowMs?: number;
 }
 
@@ -110,8 +128,10 @@ function computeConfluenceScore(params: {
   technical: TechnicalAnalysisResult;
   fundamental: FundamentalAnalysisResult;
   isOverextended: boolean;
+  vwapEval: VwapLocationEvaluation | null;
+  microCheck: TickDirectionCheck | null;
 }): ConfluenceBreakdown {
-  const { evaluatedSide, technical, fundamental, isOverextended } = params;
+  const { evaluatedSide, technical, fundamental, isOverextended, vwapEval, microCheck } = params;
 
   if (!evaluatedSide) {
     // Neutral / unclear baseline score for diagnostic visibility
@@ -207,8 +227,24 @@ function computeConfluenceScore(params: {
   }
   const triggerAndRsiScore = Math.min(30, patternPts + rsiPts);
 
+  let adjustment = 0;
+  if (technical.liquiditySweep.confirmed && technical.liquiditySweep.side === evaluatedSide) {
+    adjustment += STRATEGY_CONFIG.liquiditySweep.sweepBonusPoints;
+  }
+  if (vwapEval) {
+    adjustment += vwapEval.bonusPoints - vwapEval.penaltyPoints;
+  }
+  if (microCheck) {
+    adjustment += microCheck.bonusPoints;
+  }
+
+  const total = Math.max(
+    0,
+    Math.min(100, trendAndMacroScore + locationAndBosScore + triggerAndRsiScore + adjustment)
+  );
+
   return {
-    total: Math.min(100, trendAndMacroScore + locationAndBosScore + triggerAndRsiScore),
+    total,
     trendAndMacroScore,
     locationAndBosScore,
     triggerAndRsiScore,
@@ -337,6 +373,7 @@ export class DecisionValidator {
   private readonly calendarService: EconomicCalendarService;
   private readonly strategyModeStore?: StrategyModeStore;
   private readonly stateStore?: SqliteStateStore;
+  private readonly tickAnalyzer: TickMicrostructureAnalyzer;
   private readonly defaultMode: StrategyMode;
   private readonly cooldownMs: number;
   private lastEvaluatedCandleTimeMs: number | null = null;
@@ -352,6 +389,7 @@ export class DecisionValidator {
     calendarService: EconomicCalendarService;
     strategyModeStore?: StrategyModeStore;
     stateStore?: SqliteStateStore;
+    tickAnalyzer?: TickMicrostructureAnalyzer;
     defaultMode?: StrategyMode;
     cooldownMinutes: number;
   }) {
@@ -360,6 +398,7 @@ export class DecisionValidator {
     this.calendarService = params.calendarService;
     this.strategyModeStore = params.strategyModeStore;
     this.stateStore = params.stateStore;
+    this.tickAnalyzer = params.tickAnalyzer ?? new TickMicrostructureAnalyzer();
     this.defaultMode = params.defaultMode ?? 'balanced';
     this.cooldownMs = params.cooldownMinutes * 60 * 1000;
 
@@ -414,6 +453,15 @@ export class DecisionValidator {
       this.dxyProvider.getDxySnapshot(),
     ]);
 
+    const session = evaluateTradingSession(nowMs);
+    const tickMicrostructure =
+      input.tickMicrostructure ??
+      this.tickAnalyzer.analyze({
+        maxSpreadPoints: input.maxSpreadPoints,
+        fallbackSpreadPoints: input.tick.spreadPoints,
+        nowMs,
+      });
+
     const macro = this.macroStore.getState();
     const fundamental = evaluateFundamental(dxy, macro);
     const technical = analyzeTechnicalStage({
@@ -424,18 +472,24 @@ export class DecisionValidator {
       currentPrice: input.tick.bid,
     });
 
-    // Hard Guardrail #1: Economic Calendar
+    // Hard Guardrail #1: Economic Calendar & Rollover Blackout
     const gate1Calendar: GateStatus = calendar.isBlackout
       ? {
           passed: false,
-          title: '1. Kalender Ekonomi',
+          title: '1. Kalender & Sesi',
           detail: `NEWS_BLACKOUT: ${calendar.activeBlackoutEvents.map((e) => e.title).join(', ')} (±30m)`,
         }
-      : {
-          passed: true,
-          title: '1. Kalender Ekonomi',
-          detail: `Aman (${calendar.todaysHighImpactUsdEvents.length} berita High-Impact USD hari ini, tidak ada di jendela ±30m)`,
-        };
+      : session.isBlackout
+        ? {
+            passed: false,
+            title: '1. Kalender & Sesi',
+            detail: session.detail,
+          }
+        : {
+            passed: true,
+            title: '1. Kalender & Sesi',
+            detail: `${session.displayLabel} (${session.wibClock}) | News Aman (${calendar.todaysHighImpactUsdEvents.length} event USD hari ini)`,
+          };
 
     // Tier 1 Swing Eligibility Check
     const tier1TrendValid =
@@ -599,11 +653,26 @@ export class DecisionValidator {
       });
     }
 
+    const vwapEvaluation = evaluatedSide
+      ? evaluateVwapLocation({
+          side: evaluatedSide,
+          price: evaluatedSide === 'BUY' ? input.tick.ask : input.tick.bid,
+          atr14: technical.atr14,
+          context: technical.vwapContext,
+        })
+      : null;
+
+    const microCheck = evaluatedSide
+      ? this.tickAnalyzer.evaluateDirection(evaluatedSide, tickMicrostructure)
+      : null;
+
     const confluenceScore = computeConfluenceScore({
       evaluatedSide,
       technical,
       fundamental,
       isOverextended,
+      vwapEval: vwapEvaluation,
+      microCheck,
     });
 
     // Gate 2 Diagnostic Status
@@ -633,7 +702,23 @@ export class DecisionValidator {
 
     // Gate 3 Diagnostic Status
     const gate3Passed =
-      tier === 'TIER_1_SWING' ? technical.passed : tier === 'TIER_2_INTRADAY';
+      !technical.volatilityRegime.isDeadMarket &&
+      !(vwapEvaluation?.blockedByOpposingDayLevel ?? false) &&
+      !(microCheck?.opposed ?? false) &&
+      (tier === 'TIER_1_SWING' ? technical.passed : tier === 'TIER_2_INTRADAY');
+
+    let gate3RejectDetail =
+      retestPlan
+        ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
+        : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
+    if (technical.volatilityRegime.isDeadMarket) {
+      gate3RejectDetail = technical.volatilityRegime.detail;
+    } else if (vwapEvaluation?.blockedByOpposingDayLevel && vwapEvaluation.reason) {
+      gate3RejectDetail = vwapEvaluation.reason;
+    } else if (microCheck?.opposed && microCheck.reason) {
+      gate3RejectDetail = microCheck.reason;
+    }
+
     const gate3EntryPoint: GateStatus = gate3Passed
       ? {
           passed: true,
@@ -646,41 +731,49 @@ export class DecisionValidator {
       : {
           passed: false,
           title: '3. Konfirmasi M15/H1',
-          detail: retestPlan
-            ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
-            : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi',
+          detail: gate3RejectDetail,
         };
 
     // Gate 4 Diagnostic Status
     const minRrrRequired = tier === 'TIER_2_INTRADAY' || strategyMode === 'balanced' ? 1.5 : 2.0;
+    const spreadGuardPassed = !tickMicrostructure.isSpreadAnomaly;
     const gate4Risk: GateStatus = risk
-      ? risk.passed && !isOverextended
+      ? risk.passed && !isOverextended && spreadGuardPassed
         ? {
             passed: true,
             title: '4. Risk & Spread',
-            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_1_SWING' ? '2.0' : '1.5'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%)`,
+            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts (Median ${tickMicrostructure.medianSpreadPoints} pts) | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_1_SWING' ? '2.0' : '1.5'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%)`,
           }
         : {
             passed: false,
             title: '4. Risk & Spread',
-            detail: isOverextended && risk.passed
-              ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
-              : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
+            detail: !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
+              ? tickMicrostructure.spreadAnomalyReason
+              : isOverextended && risk.passed
+                ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
+                : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
           }
       : {
           passed: false,
           title: '4. Risk & Spread',
-          detail: `Spread ${input.tick.spreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
+          detail: !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
+            ? tickMicrostructure.spreadAnomalyReason
+            : `Spread ${input.tick.spreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
         };
 
-    // Final Verdict & Score Mapping
+    // Final Verdict & Session-Adjusted Score Mapping
     let decision: DecisionVerdict = 'WAIT_AND_SEE';
     let decisionLabel: DecisionLabel = 'WAIT & SEE';
     let signal: TradeSignal | null = null;
 
+    const requiredScore = getRequiredScoreForSession(session, strategyMode);
     const hardGuardrailsOk =
       !calendar.isBlackout &&
-      input.tick.spreadPoints <= input.maxSpreadPoints &&
+      !session.isBlackout &&
+      !technical.volatilityRegime.isDeadMarket &&
+      !tickMicrostructure.isSpreadAnomaly &&
+      !(vwapEvaluation?.blockedByOpposingDayLevel ?? false) &&
+      !(microCheck?.opposed ?? false) &&
       risk !== null &&
       risk.passed &&
       !isOverextended;
@@ -689,12 +782,11 @@ export class DecisionValidator {
       hardGuardrailsOk &&
       evaluatedSide &&
       risk &&
-      confluenceScore.total >= STRATEGY_CONFIG.confluence.minScore
+      confluenceScore.total >= requiredScore
     ) {
       if (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && strategyMode === 'balanced')) {
         const isStrong = confluenceScore.total >= STRATEGY_CONFIG.confluence.strongScore;
-        if (tier === 'TIER_1_SWING' && !isStrong) {
-          // Tier 1 requires high confluence (>= 75 or all Tier 1 gates passed -> score is >= 80)
+        if (tier === 'TIER_1_SWING' && confluenceScore.total < getRequiredScoreForSession(session, 'strict')) {
           decision = 'WAIT_AND_SEE';
           decisionLabel = 'WAIT & SEE';
         } else {
@@ -746,7 +838,14 @@ export class DecisionValidator {
           };
         }
       }
-    } else if (!calendar.isBlackout && strategyMode === 'balanced' && retestPlan) {
+    } else if (
+      !calendar.isBlackout &&
+      !session.isBlackout &&
+      !technical.volatilityRegime.isDeadMarket &&
+      !tickMicrostructure.isSpreadAnomaly &&
+      strategyMode === 'balanced' &&
+      retestPlan
+    ) {
       decision = 'WAIT_RETEST';
       decisionLabel = 'WAIT RETEST';
     }
@@ -768,6 +867,9 @@ export class DecisionValidator {
       technical,
       fundamental,
       calendar,
+      session,
+      tickMicrostructure,
+      vwapEvaluation,
       risk,
       signal,
       isNewsBlackout: calendar.isBlackout,
