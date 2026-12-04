@@ -1,3 +1,4 @@
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
 
 export interface SRDetectionResult {
@@ -41,7 +42,7 @@ function extractPivotLevels(candles: Candle[]): { highs: number[]; lows: number[
   return { highs, lows };
 }
 
-function clusterPivots(levels: number[], clusterThreshold: number): number[] {
+export function clusterPivotLevels(levels: number[], clusterThreshold: number): number[] {
   const sorted = [...levels].sort((a, b) => a - b);
   const clustered: number[] = [];
   for (const level of sorted) {
@@ -66,11 +67,17 @@ export function detectH4H1SupportResistance(params: {
   atr14: number;
   probeCandle?: Candle | null;
 }): SRDetectionResult {
-  const zoneTolerance = roundPrice(Math.max(0.25, params.atr14 * 0.35), 2);
-  const clusterRadius = Math.max(zoneTolerance, 1.5);
+  const zoneTolerance = roundPrice(
+    Math.max(
+      STRATEGY_CONFIG.sr.minZoneToleranceUsd,
+      params.atr14 * STRATEGY_CONFIG.sr.zoneToleranceAtrMultiplier
+    ),
+    2
+  );
+  const clusterRadius = Math.max(zoneTolerance, STRATEGY_CONFIG.sr.minClusterRadiusUsd);
 
-  const h4Slice = params.h4Candles.slice(-100);
-  const h1Slice = params.h1Candles.slice(-120);
+  const h4Slice = params.h4Candles.slice(-STRATEGY_CONFIG.sr.h4Lookback);
+  const h1Slice = params.h1Candles.slice(-STRATEGY_CONFIG.sr.h1Lookback);
 
   const h4Pivots = extractPivotLevels(h4Slice);
   const h1Pivots = extractPivotLevels(h1Slice);
@@ -78,12 +85,12 @@ export function detectH4H1SupportResistance(params: {
   const allHighs = [...h4Pivots.highs, ...h1Pivots.highs];
   const allLows = [...h4Pivots.lows, ...h1Pivots.lows];
 
-  const clusteredSupports = clusterPivots(
+  const clusteredSupports = clusterPivotLevels(
     allLows.filter((lvl) => lvl <= params.referencePrice + zoneTolerance),
     clusterRadius
   ).sort((a, b) => b - a);
 
-  const clusteredResistances = clusterPivots(
+  const clusteredResistances = clusterPivotLevels(
     allHighs.filter((lvl) => lvl >= params.referencePrice - zoneTolerance),
     clusterRadius
   ).sort((a, b) => a - b);
@@ -111,8 +118,8 @@ export function detectH4H1SupportResistance(params: {
       Math.abs(params.referencePrice - nearestResistance) <= zoneTolerance);
 
   return {
-    supports: clusteredSupports.slice(0, 4),
-    resistances: clusteredResistances.slice(0, 4),
+    supports: clusteredSupports.slice(0, STRATEGY_CONFIG.sr.maxLevelsReturned),
+    resistances: clusteredResistances.slice(0, STRATEGY_CONFIG.sr.maxLevelsReturned),
     nearestSupport,
     nearestResistance,
     zoneTolerance,

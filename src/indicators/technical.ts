@@ -1,4 +1,5 @@
-import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
+import { Candle } from '../providers/IMarketDataProvider.js';
+import { clusterPivotLevels } from './srDetector.js';
 
 export interface SupportResistanceLevels {
   supports: number[];
@@ -168,22 +169,14 @@ export function detectSupportResistance(
     }
   }
 
-  const clusterLevels = (levels: number[]): number[] => {
-    const sorted = [...levels].sort((a, b) => a - b);
-    const clustered: number[] = [];
-    for (const lvl of sorted) {
-      const last = clustered[clustered.length - 1];
-      if (last === undefined || Math.abs(lvl - last) > clusterThresholdUsd) {
-        clustered.push(roundPrice(lvl));
-      } else {
-        clustered[clustered.length - 1] = roundPrice((last + lvl) / 2);
-      }
-    }
-    return clustered;
-  };
-
-  const supports = clusterLevels(rawLows.filter((l) => l < currentPrice)).sort((a, b) => b - a);
-  const resistances = clusterLevels(rawHighs.filter((h) => h > currentPrice)).sort((a, b) => a - b);
+  const supports = clusterPivotLevels(
+    rawLows.filter((l) => l < currentPrice),
+    clusterThresholdUsd
+  ).sort((a, b) => b - a);
+  const resistances = clusterPivotLevels(
+    rawHighs.filter((h) => h > currentPrice),
+    clusterThresholdUsd
+  ).sort((a, b) => a - b);
 
   return {
     supports: supports.slice(0, 3),

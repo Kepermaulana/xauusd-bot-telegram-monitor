@@ -1,3 +1,4 @@
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import {
   calculateATR,
   calculateRSI,
@@ -155,20 +156,27 @@ export function classifyMarketStructure(candles: Candle[]): MarketStructureResul
 }
 
 export function isRsiValidForBuy(currRsi: number, prevRsi: number | null): boolean {
-  if (currRsi > 70) {
+  const { buyMax, buyHealthyMin, buyHealthyMax, buyOversoldExitMax } = STRATEGY_CONFIG.rsiFilter;
+  if (currRsi > buyMax) {
     return false;
   }
-  const exitingOversold = currRsi < 35 || (prevRsi !== null && prevRsi < 35 && currRsi <= 60);
-  const healthyPullback = currRsi >= 35 && currRsi <= 55;
+  const exitingOversold =
+    currRsi < buyHealthyMin ||
+    (prevRsi !== null && prevRsi < buyHealthyMin && currRsi <= buyOversoldExitMax);
+  const healthyPullback = currRsi >= buyHealthyMin && currRsi <= buyHealthyMax;
   return exitingOversold || healthyPullback;
 }
 
 export function isRsiValidForSell(currRsi: number, prevRsi: number | null): boolean {
-  if (currRsi < 30) {
+  const { sellMin, sellHealthyMin, sellHealthyMax, sellOverboughtExitMin } =
+    STRATEGY_CONFIG.rsiFilter;
+  if (currRsi < sellMin) {
     return false;
   }
-  const exitingOverbought = currRsi > 65 || (prevRsi !== null && prevRsi > 65 && currRsi >= 40);
-  const healthyPullback = currRsi >= 45 && currRsi <= 65;
+  const exitingOverbought =
+    currRsi > sellHealthyMax ||
+    (prevRsi !== null && prevRsi > sellHealthyMax && currRsi >= sellOverboughtExitMin);
+  const healthyPullback = currRsi >= sellHealthyMin && currRsi <= sellHealthyMax;
   return exitingOverbought || healthyPullback;
 }
 
@@ -208,7 +216,7 @@ function detectImpulseDisplacement(
   currentPrice: number,
   atr14: number
 ): ImpulseDisplacementResult {
-  const window = closedM15.slice(-16);
+  const window = closedM15.slice(-STRATEGY_CONFIG.impulse.lookbackBars);
   if (window.length < 3 || atr14 <= 0) {
     return {
       side: null,
@@ -255,7 +263,7 @@ function detectImpulseDisplacement(
 
   const dropAfterHigh = roundPrice(Math.max(0, swingHigh - lowestAfterHigh), 2);
   const riseAfterLow = roundPrice(Math.max(0, highestAfterLow - swingLow), 2);
-  const threshold = atr14 * 1.2;
+  const threshold = atr14 * STRATEGY_CONFIG.impulse.atrMultiplier;
 
   if (
     dropAfterHigh >= threshold &&

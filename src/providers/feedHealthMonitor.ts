@@ -1,4 +1,5 @@
 import { DataProviderType } from '../config/env.js';
+import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 import { SymbolSpecification } from './IMarketDataProvider.js';
 
@@ -40,7 +41,16 @@ export interface FeedHealthMonitorOptions {
   contractSize?: number;
   minVolume?: number;
   startedAtMs?: number;
+  stateStore?: SqliteStateStore;
 }
+
+interface PersistedFeedHealthState {
+  lastTickAtMs: number | null;
+  wasStale: boolean;
+  lastStaleAlertAtMs: number | null;
+}
+
+const FEED_HEALTH_KEY = 'feed_health';
 
 const WEEKEND_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
   timeZone: 'Asia/Jakarta',
@@ -103,6 +113,7 @@ export class FeedHealthMonitor {
   private readonly staleThresholdMs: number;
   private readonly alertCooldownMs: number;
   private readonly startedAtMs: number;
+  private readonly stateStore?: SqliteStateStore;
 
   private activeSymbol: string;
   private contractSize: number;
@@ -122,6 +133,23 @@ export class FeedHealthMonitor {
     this.contractSize = options.contractSize ?? 100;
     this.minVolume = options.minVolume ?? 0.01;
     this.startedAtMs = options.startedAtMs ?? Date.now();
+    this.stateStore = options.stateStore;
+
+    const saved = this.stateStore?.getJson<PersistedFeedHealthState>(FEED_HEALTH_KEY);
+    if (saved) {
+      this.lastTickAtMs = typeof saved.lastTickAtMs === 'number' ? saved.lastTickAtMs : null;
+      this.wasStale = Boolean(saved.wasStale);
+      this.lastStaleAlertAtMs =
+        typeof saved.lastStaleAlertAtMs === 'number' ? saved.lastStaleAlertAtMs : null;
+    }
+  }
+
+  private persistState(): void {
+    this.stateStore?.setJson<PersistedFeedHealthState>(FEED_HEALTH_KEY, {
+      lastTickAtMs: this.lastTickAtMs,
+      wasStale: this.wasStale,
+      lastStaleAlertAtMs: this.lastStaleAlertAtMs,
+    });
   }
 
   public recordTick(params: {
@@ -143,6 +171,7 @@ export class FeedHealthMonitor {
       this.lastLatencyMs = Math.max(0, Math.round(params.latencyMs));
     }
     this.lastError = null;
+    this.persistState();
   }
 
   public recordFailure(errorMessage: string): void {
@@ -224,6 +253,7 @@ export class FeedHealthMonitor {
     let shouldSendRecoveredAlert = false;
 
     if (snapshot.status === 'STALE_DISCONNECTED') {
+      const prevWasStale = this.wasStale;
       this.wasStale = true;
       if (
         this.lastStaleAlertAtMs === null ||
@@ -232,12 +262,19 @@ export class FeedHealthMonitor {
         this.lastStaleAlertAtMs = nowMs;
         shouldSendStaleAlert = true;
       }
+      if (!prevWasStale || shouldSendStaleAlert) {
+        this.persistState();
+      }
     } else if (snapshot.status === 'HEALTHY' && this.wasStale) {
       this.wasStale = false;
       shouldSendRecoveredAlert = true;
+      this.persistState();
     } else if (snapshot.status === 'MARKET_CLOSED') {
       // Do not keep stale alarm latched over scheduled weekend closure
-      this.wasStale = false;
+      if (this.wasStale) {
+        this.wasStale = false;
+        this.persistState();
+      }
     }
 
     return {

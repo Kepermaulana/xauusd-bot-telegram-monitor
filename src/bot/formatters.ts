@@ -3,7 +3,7 @@ import { DecisionValidationResult } from '../engine/decisionValidator.js';
 import { CalendarCheckResult } from '../engine/economicCalendar.js';
 import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
-import { LiveAdvisory, MarketOverview } from '../engine/SignalEngine.js';
+import { LiveAdvisory, MarketOverview } from '../engine/liveAdvisory.js';
 import { StrategyMode } from '../engine/strategyModeStore.js';
 import { TradeSignal } from '../engine/TradeSignal.js';
 import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
@@ -583,5 +583,44 @@ export function formatFeedRecoveredAlertMessage(feed: FeedHealthSnapshot): strin
     '• Status: Harga real-time kembali mengalir. Pengiriman sinyal otomatis diaktifkan kembali.',
     '',
     `🕒 ${escapeHtml(formatWibTimestamp(Date.now()))}`,
+  ].join('\n');
+}
+
+export function formatNewsBlackoutAlertMessage(params: {
+  title: string;
+  timeWib: string;
+}): string {
+  return [
+    '⚠️ <b>NEWS BLACKOUT — PERINGATAN VOLATILITAS XAU/USD</b>',
+    '',
+    `• Berita High-Impact USD: <b>${escapeHtml(params.title)}</b>`,
+    `• Jadwal Rilis: <b>${escapeHtml(params.timeWib)}</b>`,
+    '• Status: Sinyal BUY/SELL ditahan sementara (±30 menit sekitar rilis berita).',
+  ].join('\n');
+}
+
+export function formatWaitRetestAlertMessage(params: {
+  symbol: string;
+  strategyMode: StrategyMode;
+  confluenceScoreTotal: number;
+  bid: number;
+  ask: number;
+  side: 'BUY' | 'SELL';
+  zoneLow: number;
+  zoneHigh: number;
+  stopLoss: number;
+  takeProfit1: number;
+  riskPercent: number;
+  recommendedLot: number;
+  reason: string;
+}): string {
+  return [
+    `⏳ <b>WAIT RETEST (${params.side} ON PULLBACK) — ${escapeHtml(params.symbol)}</b>`,
+    `<code>[MODE: ${params.strategyMode.toUpperCase()} • SCORE ${params.confluenceScoreTotal}/100]</code>`,
+    '',
+    `• Harga Saat Ini: <b>${params.bid.toFixed(2)}</b> / <b>${params.ask.toFixed(2)}</b>`,
+    `• Zona Entry Ideal (38.2%–61.8%): <b>${params.zoneLow.toFixed(2)} – ${params.zoneHigh.toFixed(2)}</b>`,
+    `• Proyeksi SL: <code>${params.stopLoss.toFixed(2)}</code> | TP1 (1:2): <code>${params.takeProfit1.toFixed(2)}</code> | Lot (${params.riskPercent}%): <code>${params.recommendedLot.toFixed(2)}</code>`,
+    `• Catatan: ${escapeHtml(params.reason)}`,
   ].join('\n');
 }

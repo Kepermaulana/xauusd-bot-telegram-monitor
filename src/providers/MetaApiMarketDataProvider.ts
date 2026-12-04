@@ -117,10 +117,6 @@ function mapBrokerAccountType(rawType?: string): BrokerAccountType | undefined {
   return undefined;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /**
  * Strictly read-only MetaApi Cloud adapter (macOS-friendly headless MT5 access).
  * Supports dynamic FBS gold symbol auto-discovery, broker contract specification reading,
@@ -136,6 +132,9 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
   private symbolSpec: SymbolSpecification;
   private cachedAccountInfo: AccountSnapshot | null = null;
   private reconnectingPromise: Promise<void> | null = null;
+  private shuttingDown = false;
+  private pendingReconnectAbort: (() => void) | null = null;
+  private cachedDailyOpen: { dayKey: string; value: number; expiresAtMs: number } | null = null;
 
   constructor(options: MetaApiProviderOptions) {
     this.options = options;
@@ -152,16 +151,36 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
   }
 
   public async connect(): Promise<void> {
+    this.shuttingDown = false;
     await this.establishConnectionWithBackoff();
+  }
+
+  private abortableSleep(ms: number): Promise<void> {
+    if (this.options.sleepFn) {
+      return this.options.sleepFn(ms);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingReconnectAbort = null;
+        resolve();
+      }, ms);
+      this.pendingReconnectAbort = () => {
+        clearTimeout(timer);
+        this.pendingReconnectAbort = null;
+        resolve();
+      };
+    });
   }
 
   private async establishConnectionWithBackoff(): Promise<void> {
     const maxAttempts = this.options.reconnectMaxAttempts ?? 4;
     const baseDelayMs = this.options.reconnectBaseDelayMs ?? 1000;
-    const sleep = this.options.sleepFn ?? defaultSleep;
 
     let lastError: Error | null = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.shuttingDown) {
+        throw new Error('Koneksi MetaApi dibatalkan karena shutdown');
+      }
       try {
         await this.connectOnce();
         return;
@@ -171,10 +190,10 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
         logger.warn(`Koneksi MetaApi percobaan ${attempt}/${maxAttempts} gagal`, {
           error: lastError.message,
         });
-        if (attempt < maxAttempts) {
+        if (attempt < maxAttempts && !this.shuttingDown) {
           const delayMs = Math.min(30_000, baseDelayMs * 2 ** (attempt - 1));
           logger.info(`Mencoba reconnect MetaApi dalam ${delayMs} ms (exponential backoff)...`);
-          await sleep(delayMs);
+          await this.abortableSleep(delayMs);
         }
       }
     }
@@ -285,6 +304,8 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
   }
 
   public async disconnect(): Promise<void> {
+    this.shuttingDown = true;
+    this.pendingReconnectAbort?.();
     if (this.connection) {
       await this.connection.close();
     }
@@ -335,14 +356,30 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
 
       let dailyOpen: number | undefined;
       let dailyChangePercent: number | undefined;
-      try {
-        const h4 = await this.getCandles('H4', 6);
-        if (h4.length > 0) {
-          dailyOpen = h4[0].open;
-          dailyChangePercent = roundPrice(((price.bid - dailyOpen) / dailyOpen) * 100, 2);
+      const utcDayKey = new Date(timestampMs).toISOString().slice(0, 10);
+      if (
+        this.cachedDailyOpen &&
+        this.cachedDailyOpen.dayKey === utcDayKey &&
+        timestampMs < this.cachedDailyOpen.expiresAtMs
+      ) {
+        dailyOpen = this.cachedDailyOpen.value;
+      } else {
+        try {
+          const h4 = await this.getCandles('H4', 6);
+          if (h4.length > 0) {
+            dailyOpen = h4[0].open;
+            this.cachedDailyOpen = {
+              dayKey: utcDayKey,
+              value: dailyOpen,
+              expiresAtMs: timestampMs + 15 * 60 * 1000,
+            };
+          }
+        } catch {
+          // Optional daily open enrichment
         }
-      } catch {
-        // Optional daily open enrichment
+      }
+      if (dailyOpen !== undefined && dailyOpen > 0) {
+        dailyChangePercent = roundPrice(((price.bid - dailyOpen) / dailyOpen) * 100, 2);
       }
 
       return {

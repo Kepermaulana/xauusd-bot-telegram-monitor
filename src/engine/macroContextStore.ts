@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 
 export type FedStance = 'HAWKISH' | 'NEUTRAL' | 'DOVISH';
@@ -11,6 +12,8 @@ export interface MacroState {
   updatedAtWib: string;
 }
 
+const SQLITE_KEY = 'macro_state';
+
 const DEFAULT_MACRO_STATE: MacroState = {
   fedStance: 'NEUTRAL',
   safeHavenRisk: 'NORMAL',
@@ -19,11 +22,16 @@ const DEFAULT_MACRO_STATE: MacroState = {
 
 export class MacroContextStore {
   private readonly filePath: string;
+  private readonly stateStore?: SqliteStateStore;
   private state: MacroState;
 
-  constructor(filePath = path.resolve(process.cwd(), 'data', 'macro-state.json')) {
+  constructor(
+    filePath = path.resolve(process.cwd(), 'data', 'macro-state.json'),
+    stateStore?: SqliteStateStore
+  ) {
     this.filePath = filePath;
-    this.state = this.loadFromDisk();
+    this.stateStore = stateStore;
+    this.state = this.loadInitialState();
   }
 
   public getState(): MacroState {
@@ -36,7 +44,7 @@ export class MacroContextStore {
       fedStance,
       updatedAtWib: formatWibTimestamp(new Date()),
     };
-    this.saveToDisk();
+    this.persistState();
     return this.getState();
   }
 
@@ -46,8 +54,49 @@ export class MacroContextStore {
       safeHavenRisk,
       updatedAtWib: formatWibTimestamp(new Date()),
     };
-    this.saveToDisk();
+    this.persistState();
     return this.getState();
+  }
+
+  private sanitize(parsed: Partial<MacroState>): MacroState {
+    const fedStance: FedStance =
+      parsed.fedStance === 'HAWKISH' ||
+      parsed.fedStance === 'DOVISH' ||
+      parsed.fedStance === 'NEUTRAL'
+        ? parsed.fedStance
+        : 'NEUTRAL';
+    const safeHavenRisk: SafeHavenRisk =
+      parsed.safeHavenRisk === 'ELEVATED' || parsed.safeHavenRisk === 'NORMAL'
+        ? parsed.safeHavenRisk
+        : 'NORMAL';
+
+    return {
+      fedStance,
+      safeHavenRisk,
+      updatedAtWib:
+        typeof parsed.updatedAtWib === 'string'
+          ? parsed.updatedAtWib
+          : formatWibTimestamp(new Date()),
+    };
+  }
+
+  private loadInitialState(): MacroState {
+    if (this.stateStore) {
+      const stored = this.stateStore.getJson<Partial<MacroState>>(SQLITE_KEY);
+      if (stored) {
+        return this.sanitize(stored);
+      }
+      // Migrate automatically from legacy JSON file if present
+      if (fs.existsSync(this.filePath)) {
+        const migrated = this.loadFromDisk();
+        this.stateStore.setJson(SQLITE_KEY, migrated);
+        return migrated;
+      }
+      const initial = { ...DEFAULT_MACRO_STATE, updatedAtWib: formatWibTimestamp(new Date()) };
+      this.stateStore.setJson(SQLITE_KEY, initial);
+      return initial;
+    }
+    return this.loadFromDisk();
   }
 
   private loadFromDisk(): MacroState {
@@ -61,31 +110,17 @@ export class MacroContextStore {
 
       const raw = fs.readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<MacroState>;
-      const fedStance: FedStance =
-        parsed.fedStance === 'HAWKISH' ||
-        parsed.fedStance === 'DOVISH' ||
-        parsed.fedStance === 'NEUTRAL'
-          ? parsed.fedStance
-          : 'NEUTRAL';
-      const safeHavenRisk: SafeHavenRisk =
-        parsed.safeHavenRisk === 'ELEVATED' || parsed.safeHavenRisk === 'NORMAL'
-          ? parsed.safeHavenRisk
-          : 'NORMAL';
-
-      return {
-        fedStance,
-        safeHavenRisk,
-        updatedAtWib:
-          typeof parsed.updatedAtWib === 'string'
-            ? parsed.updatedAtWib
-            : formatWibTimestamp(new Date()),
-      };
+      return this.sanitize(parsed);
     } catch {
       return { ...DEFAULT_MACRO_STATE, updatedAtWib: formatWibTimestamp(new Date()) };
     }
   }
 
-  private saveToDisk(): void {
+  private persistState(): void {
+    if (this.stateStore) {
+      this.stateStore.setJson(SQLITE_KEY, this.state);
+      return;
+    }
     this.ensureDir();
     fs.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), 'utf8');
   }

@@ -1,9 +1,35 @@
+import { z } from 'zod';
 import { calculateEMA, getLatestDefined } from '../indicators/technical.js';
 import { Candle, IMarketDataProvider, roundPrice } from './IMarketDataProvider.js';
+import { getErrorMessage } from '../utils/errors.js';
 import { createLogger } from '../utils/logger.js';
 import { formatWibTimestamp } from '../utils/time.js';
 
 const logger = createLogger('DxyProvider');
+
+const yahooDxyResponseSchema = z.object({
+  chart: z
+    .object({
+      result: z
+        .array(
+          z.object({
+            indicators: z
+              .object({
+                quote: z
+                  .array(
+                    z.object({
+                      close: z.array(z.number().nullable()).optional(),
+                    })
+                  )
+                  .optional(),
+              })
+              .optional(),
+          })
+        )
+        .optional(),
+    })
+    .optional(),
+});
 
 export type DxyTrend = 'STRENGTHENING' | 'WEAKENING' | 'NEUTRAL';
 
@@ -118,13 +144,8 @@ export class DxyProvider {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const json = (await res.json()) as {
-        chart?: {
-          result?: Array<{
-            indicators?: { quote?: Array<{ close?: Array<number | null> }> };
-          }>;
-        };
-      };
+      const rawJson: unknown = await res.json();
+      const json = yahooDxyResponseSchema.parse(rawJson);
       const rawCloses = json.chart?.result?.[0]?.indicators?.quote?.[0]?.close ?? [];
       const closes = rawCloses.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
       if (closes.length >= 6) {
@@ -139,7 +160,7 @@ export class DxyProvider {
       }
     } catch (error) {
       logger.warn('Gagal mengambil data DXY dari Yahoo Finance, memakai fallback netral', {
-        error: (error as Error).message,
+        error: getErrorMessage(error),
       });
     }
 

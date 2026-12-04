@@ -63,6 +63,7 @@ export interface Mt5BridgeOptions {
   symbol: string;
   pointSize: number;
   defaultEquityUsd: number;
+  staleSeconds?: number;
 }
 
 /**
@@ -71,6 +72,7 @@ export interface Mt5BridgeOptions {
 export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
   public readonly name = 'mt5_bridge';
   private readonly options: Mt5BridgeOptions;
+  private readonly staleThresholdMs: number;
   private server: http.Server | null = null;
   private latestTick: MarketTick | null = null;
   private activeSymbol: string;
@@ -85,6 +87,7 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
 
   constructor(options: Mt5BridgeOptions) {
     this.options = options;
+    this.staleThresholdMs = (options.staleSeconds ?? 60) * 1000;
     this.activeSymbol = options.symbol;
     this.symbolSpec = createDefaultXauSpecification(options.symbol, options.pointSize);
     this.accountInfo = {
@@ -109,13 +112,17 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
       return;
     }
 
-    this.server = http.createServer((req, res) => {
+    const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+    server.requestTimeout = 10_000;
+    server.headersTimeout = 5_000;
+    server.keepAliveTimeout = 5_000;
+    this.server = server;
 
     await new Promise<void>((resolve, reject) => {
-      this.server!.once('error', reject);
-      this.server!.listen(this.options.port, this.options.host, () => {
+      server.once('error', reject);
+      server.listen(this.options.port, this.options.host, () => {
         logger.info(
           `MT5 Local Bridge aktif di http://${this.options.host}:${this.options.port} (Read-Only Push Receiver)`
         );
@@ -125,11 +132,12 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
   }
 
   public async disconnect(): Promise<void> {
-    if (!this.server) {
+    const server = this.server;
+    if (!server) {
       return;
     }
     await new Promise<void>((resolve, reject) => {
-      this.server!.close((err) => (err ? reject(err) : resolve()));
+      server.close((err) => (err ? reject(err) : resolve()));
     });
     this.server = null;
     logger.info('MT5 Local Bridge dimatikan');
@@ -139,7 +147,7 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
     if (!this.server || !this.latestTick) {
       return false;
     }
-    return Date.now() - this.latestTick.timestampMs < 60_000;
+    return Date.now() - this.latestTick.timestampMs < this.staleThresholdMs;
   }
 
   public async getTick(): Promise<MarketTick> {

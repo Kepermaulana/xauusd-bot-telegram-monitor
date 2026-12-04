@@ -1,4 +1,5 @@
 import { MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 
 export type AlertDirection = 'ABOVE' | 'BELOW';
@@ -19,16 +20,32 @@ export interface TriggeredAlert {
 export class AlertManager {
   private nextId = 1;
   private readonly alerts = new Map<number, PriceAlert>();
+  private readonly stateStore?: SqliteStateStore;
+
+  constructor(stateStore?: SqliteStateStore) {
+    this.stateStore = stateStore;
+    if (this.stateStore) {
+      for (const item of this.stateStore.listAlerts()) {
+        this.alerts.set(item.id, item);
+        this.nextId = Math.max(this.nextId, item.id + 1);
+      }
+    }
+  }
 
   public addAlert(targetPrice: number, currentPrice: number): PriceAlert {
     const roundedTarget = roundPrice(targetPrice, 2);
     const direction: AlertDirection = roundedTarget >= currentPrice ? 'ABOVE' : 'BELOW';
-    const alert: PriceAlert = {
-      id: this.nextId++,
-      targetPrice: roundedTarget,
-      direction,
-      createdAtWib: formatWibTimestamp(Date.now()),
-    };
+    const createdAtWib = formatWibTimestamp(Date.now());
+
+    const alert: PriceAlert = this.stateStore
+      ? this.stateStore.insertAlert(roundedTarget, direction, createdAtWib)
+      : {
+          id: this.nextId++,
+          targetPrice: roundedTarget,
+          direction,
+          createdAtWib,
+        };
+
     this.alerts.set(alert.id, alert);
     return alert;
   }
@@ -38,7 +55,11 @@ export class AlertManager {
   }
 
   public removeAlert(id: number): boolean {
-    return this.alerts.delete(id);
+    const deleted = this.alerts.delete(id);
+    if (this.stateStore) {
+      return this.stateStore.deleteAlert(id) || deleted;
+    }
+    return deleted;
   }
 
   public evaluateTick(tick: MarketTick): TriggeredAlert[] {
@@ -57,6 +78,7 @@ export class AlertManager {
           triggeredAtWib: formatWibTimestamp(tick.timestampMs),
         });
         this.alerts.delete(alert.id);
+        this.stateStore?.deleteAlert(alert.id);
       }
     }
 

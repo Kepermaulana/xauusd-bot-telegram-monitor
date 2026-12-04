@@ -1,5 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { Timeframe } from '../providers/IMarketDataProvider.js';
+import { getErrorMessage } from '../utils/errors.js';
+import { createLogger } from '../utils/logger.js';
+
+const logger = createLogger('SignalDispatcher');
 
 export type SignalSide = 'BUY' | 'SELL';
 
@@ -29,11 +33,17 @@ export class SignalDispatcher {
 
   public onSignal(listener: (signal: TradeSignal) => void | Promise<void>): void {
     this.emitter.on(SignalDispatcher.SIGNAL_EVENT, (signal: TradeSignal) => {
-      void listener(signal);
+      Promise.resolve(listener(signal)).catch((error: unknown) => {
+        logger.error('Signal listener error', { error: getErrorMessage(error) });
+      });
     });
   }
 
   public emitSignal(signal: TradeSignal): void {
     this.emitter.emit(SignalDispatcher.SIGNAL_EVENT, signal);
+  }
+
+  public removeAllListeners(): void {
+    this.emitter.removeAllListeners(SignalDispatcher.SIGNAL_EVENT);
   }
 }

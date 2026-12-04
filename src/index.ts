@@ -5,11 +5,12 @@ import {
 import { TelegramTradingBot } from './bot/TelegramBot.js';
 import { QuickChartService } from './chart/QuickChartService.js';
 import { loadConfig } from './config/env.js';
+import { STRATEGY_CONFIG } from './config/strategyConfig.js';
 import { AlertManager } from './engine/AlertManager.js';
 import { DecisionValidator } from './engine/decisionValidator.js';
 import { EconomicCalendarService } from './engine/economicCalendar.js';
+import { buildLiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
-import { buildLiveAdvisory } from './engine/SignalEngine.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
 import { SignalDispatcher } from './engine/TradeSignal.js';
 import { ReadOnlyNoOpExecutor } from './execution/ReadOnlyNoOpExecutor.js';
@@ -17,7 +18,9 @@ import { createMarketDataProvider } from './providers/createMarketDataProvider.j
 import { DxyProvider } from './providers/dxyProvider.js';
 import { FeedHealthMonitor } from './providers/feedHealthMonitor.js';
 import { MarketTick } from './providers/IMarketDataProvider.js';
-import { createDefaultXauSpecification } from './providers/symbolResolver.js';
+import { MarketSnapshotService } from './services/MarketSnapshotService.js';
+import { SqliteStateStore } from './storage/SqliteStateStore.js';
+import { getErrorMessage, withTimeout } from './utils/errors.js';
 import { createLogger, setLogLevel } from './utils/logger.js';
 
 const logger = createLogger('Main');
@@ -32,17 +35,18 @@ async function bootstrap(): Promise<void> {
     symbol: config.mt5Symbol,
   });
 
+  const stateStore = new SqliteStateStore();
   const executor = new ReadOnlyNoOpExecutor();
   const provider = createMarketDataProvider(config);
   const chartService = new QuickChartService(config.quickChartBaseUrl);
-  const alertManager = new AlertManager();
+  const alertManager = new AlertManager(stateStore);
   const dxyProvider = new DxyProvider({
     marketProvider: provider,
     dataProviderType: config.dataProvider,
     cacheTtlMs: config.dxyCacheMinutes * 60 * 1000,
   });
-  const macroStore = new MacroContextStore();
-  const strategyModeStore = new StrategyModeStore();
+  const macroStore = new MacroContextStore(undefined, stateStore);
+  const strategyModeStore = new StrategyModeStore(undefined, stateStore);
   const calendarService = new EconomicCalendarService({
     feedUrl: config.economicCalendarUrl,
     blackoutMinutes: config.newsBlackoutMinutes,
@@ -52,6 +56,7 @@ async function bootstrap(): Promise<void> {
     macroStore,
     calendarService,
     strategyModeStore,
+    stateStore,
     cooldownMinutes: config.signalCooldownMinutes,
   });
   const dispatcher = new SignalDispatcher();
@@ -59,12 +64,19 @@ async function bootstrap(): Promise<void> {
     providerName: config.dataProvider,
     symbol: config.mt5Symbol,
     staleSeconds: config.feedStaleSeconds,
-    alertCooldownMinutes: 15,
+    alertCooldownMinutes: STRATEGY_CONFIG.operations.feedAlertCooldownMinutes,
+    stateStore,
+  });
+  const snapshotService = new MarketSnapshotService({
+    config,
+    provider,
+    feedMonitor,
   });
 
   const bot = new TelegramTradingBot({
     config,
     provider,
+    snapshotService,
     chartService,
     alertManager,
     dispatcher,
@@ -74,6 +86,7 @@ async function bootstrap(): Promise<void> {
     calendarService,
     feedMonitor,
     strategyModeStore,
+    stateStore,
   });
 
   dispatcher.onSignal(async (signal) => {
@@ -89,166 +102,188 @@ async function bootstrap(): Promise<void> {
   await bot.start();
 
   let pollingInFlight = false;
+  let isShuttingDown = false;
+  const pollTimeoutMs = Math.max(config.pollIntervalMs * 3, 25_000);
+
+  const runPollingCycle = async (): Promise<void> => {
+    let tick: MarketTick | null = null;
+    if (provider.isHealthy()) {
+      try {
+        tick = await snapshotService.fetchTrackedTick();
+      } catch (err) {
+        logger.warn('Gagal mengambil tick live', { error: getErrorMessage(err) });
+      }
+    } else {
+      feedMonitor.recordFailure(`Provider ${provider.name} dalam status tidak sehat / belum ada tick`);
+    }
+
+    const feedEval = feedMonitor.evaluate();
+    if (feedEval.shouldSendStaleAlert) {
+      await bot.sendFeedAlert(formatFeedStaleAlertMessage(feedEval));
+      logger.warn('Notifikasi feed stale terkirim ke Telegram', {
+        source: feedEval.source,
+        symbol: feedEval.symbol,
+        ageSeconds: feedEval.ageSeconds,
+      });
+    } else if (feedEval.shouldSendRecoveredAlert) {
+      await bot.sendFeedAlert(formatFeedRecoveredAlertMessage(feedEval));
+      logger.info('Notifikasi feed recovered terkirim ke Telegram', {
+        source: feedEval.source,
+        symbol: feedEval.symbol,
+      });
+    }
+
+    if (!tick) {
+      return;
+    }
+
+    const triggeredAlerts = alertManager.evaluateTick(tick);
+    for (const item of triggeredAlerts) {
+      await bot.sendTriggeredAlert(item);
+    }
+
+    if (!bot.isLiveMonitorEnabled() && !bot.isAutoSignalEnabled()) {
+      return;
+    }
+
+    const snap = await snapshotService.fetchFullAnalysisSnapshot(tick);
+
+    if (bot.isLiveMonitorEnabled()) {
+      const advisory = buildLiveAdvisory({
+        tick: snap.tick,
+        m15Candles: snap.m15,
+        h1Candles: snap.h1,
+        h4Candles: snap.h4,
+        equityUsd: snap.equityUsd,
+        riskPercent: config.defaultRiskPercent,
+        pointSize: snap.spec.pointSize,
+        maxSpreadPoints: config.maxSpreadPoints,
+        contractSize: snap.spec.contractSize,
+        minLot: snap.spec.minVolume,
+        maxLot: snap.spec.maxVolume,
+        lotStep: snap.spec.volumeStep,
+      });
+      await bot.syncLiveMonitor(advisory);
+    }
+
+    if (!bot.isAutoSignalEnabled()) {
+      return;
+    }
+
+    if (feedEval.signalBlocked) {
+      logger.debug('Auto signal diblokir oleh FeedHealthMonitor', {
+        status: feedEval.status,
+        reason: feedEval.blockReason,
+      });
+      return;
+    }
+
+    const autoCheck = await decisionValidator.evaluateForAutoSignal({
+      symbol: snap.spec.symbol,
+      tick: snap.tick,
+      d1Candles: snap.d1,
+      h4Candles: snap.h4,
+      h1Candles: snap.h1,
+      m15Candles: snap.m15,
+      equityUsd: snap.equityUsd,
+      riskPercent: config.defaultRiskPercent,
+      pointSize: snap.spec.pointSize,
+      maxSpreadPoints: config.maxSpreadPoints,
+      contractSize: snap.spec.contractSize,
+      minLot: snap.spec.minVolume,
+      maxLot: snap.spec.maxVolume,
+      lotStep: snap.spec.volumeStep,
+    });
+
+    if (autoCheck.blackoutAlertMessage) {
+      await bot.sendVolatilityAlert(autoCheck.blackoutAlertMessage);
+    }
+
+    if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
+      await bot.sendVolatilityAlert(autoCheck.retestAlertMessage);
+    }
+
+    if (autoCheck.emittedSignal) {
+      dispatcher.emitSignal(autoCheck.emittedSignal);
+      await bot.send3StageDecision(autoCheck.validation);
+      logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
+        symbol: autoCheck.emittedSignal.symbol,
+        side: autoCheck.emittedSignal.side,
+        entry: autoCheck.emittedSignal.entry,
+        rrr: autoCheck.emittedSignal.rrr,
+      });
+    } else if (autoCheck.suppressedReason) {
+      logger.debug('3-Stage validator hold', { reason: autoCheck.suppressedReason });
+    }
+  };
+
   const pollTimer = setInterval(() => {
-    if (pollingInFlight) {
+    if (pollingInFlight || isShuttingDown) {
       return;
     }
     pollingInFlight = true;
 
     void (async () => {
       try {
-        let tick: MarketTick | null = null;
-        if (provider.isHealthy()) {
-          const startedAt = Date.now();
-          try {
-            tick = await provider.getTick();
-            feedMonitor.recordTick({
-              timestampMs: tick.timestampMs,
-              symbol: tick.symbol,
-              spec: provider.getSymbolSpecification?.(),
-              latencyMs: Date.now() - startedAt,
-            });
-          } catch (err) {
-            feedMonitor.recordFailure((err as Error).message);
-            logger.warn('Gagal mengambil tick live', { error: (err as Error).message });
-          }
-        } else {
-          feedMonitor.recordFailure(`Provider ${provider.name} dalam status tidak sehat / belum ada tick`);
-        }
-
-        const feedEval = feedMonitor.evaluate();
-        if (feedEval.shouldSendStaleAlert) {
-          await bot.sendFeedAlert(formatFeedStaleAlertMessage(feedEval));
-          logger.warn('Notifikasi feed stale terkirim ke Telegram', {
-            source: feedEval.source,
-            symbol: feedEval.symbol,
-            ageSeconds: feedEval.ageSeconds,
-          });
-        } else if (feedEval.shouldSendRecoveredAlert) {
-          await bot.sendFeedAlert(formatFeedRecoveredAlertMessage(feedEval));
-          logger.info('Notifikasi feed recovered terkirim ke Telegram', {
-            source: feedEval.source,
-            symbol: feedEval.symbol,
-          });
-        }
-
-        if (!tick) {
-          return;
-        }
-
-        const triggeredAlerts = alertManager.evaluateTick(tick);
-        for (const item of triggeredAlerts) {
-          await bot.sendTriggeredAlert(item);
-        }
-
-        if (!bot.isLiveMonitorEnabled() && !bot.isAutoSignalEnabled()) {
-          return;
-        }
-
-        const [d1, h4, h1, m15, account] = await Promise.all([
-          provider.getCandles('D1', 120),
-          provider.getCandles('H4', 240),
-          provider.getCandles('H1', 240),
-          provider.getCandles('M15', 240),
-          provider.getAccountInfo(),
-        ]);
-
-        const spec =
-          provider.getSymbolSpecification?.() ??
-          createDefaultXauSpecification(
-            provider.getActiveSymbol?.() ?? config.mt5Symbol,
-            config.symbolPoint
-          );
-        const equityUsd = account.equity > 0 ? account.equity : config.defaultEquityUsd;
-
-        if (bot.isLiveMonitorEnabled()) {
-          const advisory = buildLiveAdvisory({
-            tick,
-            m15Candles: m15,
-            h1Candles: h1,
-            h4Candles: h4,
-            equityUsd,
-            riskPercent: config.defaultRiskPercent,
-            pointSize: spec.pointSize,
-            maxSpreadPoints: config.maxSpreadPoints,
-            contractSize: spec.contractSize,
-            minLot: spec.minVolume,
-            maxLot: spec.maxVolume,
-            lotStep: spec.volumeStep,
-          });
-          await bot.syncLiveMonitor(advisory);
-        }
-
-        if (!bot.isAutoSignalEnabled()) {
-          return;
-        }
-
-        if (feedEval.signalBlocked) {
-          logger.debug('Auto signal diblokir oleh FeedHealthMonitor', {
-            status: feedEval.status,
-            reason: feedEval.blockReason,
-          });
-          return;
-        }
-
-        const autoCheck = await decisionValidator.evaluateForAutoSignal({
-          symbol: spec.symbol,
-          tick,
-          d1Candles: d1,
-          h4Candles: h4,
-          h1Candles: h1,
-          m15Candles: m15,
-          equityUsd,
-          riskPercent: config.defaultRiskPercent,
-          pointSize: spec.pointSize,
-          maxSpreadPoints: config.maxSpreadPoints,
-          contractSize: spec.contractSize,
-          minLot: spec.minVolume,
-          maxLot: spec.maxVolume,
-          lotStep: spec.volumeStep,
-        });
-
-        if (autoCheck.blackoutAlertMessage) {
-          await bot.sendVolatilityAlert(autoCheck.blackoutAlertMessage);
-        }
-
-        if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
-          await bot.sendVolatilityAlert(autoCheck.retestAlertMessage);
-        }
-
-        if (autoCheck.emittedSignal) {
-          dispatcher.emitSignal(autoCheck.emittedSignal);
-          await bot.send3StageDecision(autoCheck.validation);
-          logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
-            symbol: autoCheck.emittedSignal.symbol,
-            side: autoCheck.emittedSignal.side,
-            entry: autoCheck.emittedSignal.entry,
-            rrr: autoCheck.emittedSignal.rrr,
-          });
-        } else if (autoCheck.suppressedReason) {
-          logger.debug('3-Stage validator hold', { reason: autoCheck.suppressedReason });
-        }
+        await withTimeout(runPollingCycle(), pollTimeoutMs, 'Polling cycle');
       } catch (error) {
-        logger.warn('Polling cycle error', { error: (error as Error).message });
+        logger.warn('Polling cycle error', { error: getErrorMessage(error) });
       } finally {
         pollingInFlight = false;
       }
     })();
   }, config.pollIntervalMs);
 
-  const shutdown = async (sig: string) => {
-    logger.info(`Menerima ${sig}, mematikan layanan dengan aman...`);
-    clearInterval(pollTimer);
-    await bot.stop();
-    await provider.disconnect();
-    process.exit(0);
+  const waitForPollingDrain = async (maxWaitMs = 5000): Promise<void> => {
+    const deadline = Date.now() + maxWaitMs;
+    while (pollingInFlight && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   };
 
-  process.once('SIGINT', () => void shutdown('SIGINT'));
-  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  const shutdown = async (sig: string, exitCode = 0) => {
+    if (isShuttingDown) {
+      return;
+    }
+    isShuttingDown = true;
+    logger.info(`Menerima ${sig}, mematikan layanan dengan aman...`);
+    clearInterval(pollTimer);
+    await waitForPollingDrain(5000);
+    await bot.stop().catch((err: unknown) => {
+      logger.warn('Error saat menghentikan Telegram bot', { error: getErrorMessage(err) });
+    });
+    dispatcher.removeAllListeners();
+    await provider.disconnect().catch((err: unknown) => {
+      logger.warn('Error saat menutup koneksi provider', { error: getErrorMessage(err) });
+    });
+    try {
+      stateStore.close();
+    } catch (err) {
+      logger.warn('Error saat menutup SQLite state store', { error: getErrorMessage(err) });
+    }
+    process.exit(exitCode);
+  };
+
+  process.on('unhandledRejection', (reason: unknown) => {
+    logger.error('Unhandled Promise Rejection', {
+      error: getErrorMessage(reason),
+      stack: reason instanceof Error ? reason.stack : undefined,
+    });
+  });
+
+  process.on('uncaughtException', (error: Error) => {
+    logger.error('Uncaught Exception — memicu shutdown aman', {
+      error: error.message,
+      stack: error.stack,
+    });
+    void shutdown('uncaughtException', 1);
+  });
+
+  process.once('SIGINT', () => void shutdown('SIGINT', 0));
+  process.once('SIGTERM', () => void shutdown('SIGTERM', 0));
 }
 
 bootstrap().catch((error: unknown) => {
-  logger.error('Startup gagal', { error: (error as Error).message });
+  logger.error('Startup gagal', { error: getErrorMessage(error) });
   process.exit(1);
 });

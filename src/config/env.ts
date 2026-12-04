@@ -2,12 +2,18 @@ import 'dotenv/config';
 import { z } from 'zod';
 
 export type DataProviderType = 'mock' | 'metaapi' | 'mt5_bridge';
+export type TelegramTransportType = 'polling' | 'webhook';
 
 export interface AppConfig {
   botMode: 'READ_ONLY';
   dataProvider: DataProviderType;
   telegramBotToken: string;
   allowedTelegramChatId: string;
+  telegramTransport: TelegramTransportType;
+  webhookHost: string;
+  webhookPort: number;
+  webhookPath: string;
+  webhookSecretToken?: string;
   mt5WebTerminalUrl: string;
   mt5Symbol: string;
   symbolPoint: number;
@@ -36,6 +42,11 @@ const envSchema = z.object({
   DATA_PROVIDER: z.enum(['mock', 'metaapi', 'mt5_bridge']).default('mock'),
   TELEGRAM_BOT_TOKEN: z.string().min(1, 'TELEGRAM_BOT_TOKEN wajib diisi'),
   ALLOWED_TELEGRAM_CHAT_ID: z.string().min(1, 'ALLOWED_TELEGRAM_CHAT_ID wajib diisi'),
+  TELEGRAM_TRANSPORT: z.enum(['polling', 'webhook']).default('polling'),
+  WEBHOOK_HOST: z.string().default('127.0.0.1'),
+  WEBHOOK_PORT: z.coerce.number().int().min(1).max(65535).default(8443),
+  WEBHOOK_PATH: z.string().min(1).default('/telegram/webhook'),
+  WEBHOOK_SECRET_TOKEN: z.string().optional(),
   MT5_WEB_TERMINAL_URL: z
     .string()
     .url()
@@ -98,11 +109,28 @@ export function loadConfig(rawEnv: NodeJS.ProcessEnv = process.env): AppConfig {
     }
   }
 
+  if (parsed.TELEGRAM_TRANSPORT === 'webhook') {
+    if (!parsed.WEBHOOK_SECRET_TOKEN || parsed.WEBHOOK_SECRET_TOKEN.length < 8) {
+      throw new Error(
+        'TELEGRAM_TRANSPORT=webhook membutuhkan WEBHOOK_SECRET_TOKEN minimal 8 karakter.'
+      );
+    }
+  }
+
+  const webhookPath = parsed.WEBHOOK_PATH.startsWith('/')
+    ? parsed.WEBHOOK_PATH
+    : `/${parsed.WEBHOOK_PATH}`;
+
   return {
     botMode: 'READ_ONLY',
     dataProvider: parsed.DATA_PROVIDER,
     telegramBotToken: parsed.TELEGRAM_BOT_TOKEN,
     allowedTelegramChatId: parsed.ALLOWED_TELEGRAM_CHAT_ID.trim(),
+    telegramTransport: parsed.TELEGRAM_TRANSPORT,
+    webhookHost: parsed.WEBHOOK_HOST,
+    webhookPort: parsed.WEBHOOK_PORT,
+    webhookPath,
+    webhookSecretToken: parsed.WEBHOOK_SECRET_TOKEN,
     mt5WebTerminalUrl: parsed.MT5_WEB_TERMINAL_URL,
     mt5Symbol: parsed.MT5_SYMBOL,
     symbolPoint: parsed.SYMBOL_POINT,

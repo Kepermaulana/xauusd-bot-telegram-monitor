@@ -3,6 +3,7 @@ dist/
 .env
 logs/
 data/
+data/*.db*
 *.log
 .DS_Store
 coverage/

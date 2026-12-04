@@ -1,8 +1,9 @@
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { roundPrice } from '../providers/IMarketDataProvider.js';
 import { calculateLotSize, XAUUSD_CONTRACT_SIZE_OZ } from './RiskCalculator.js';
 import { SignalSide } from './TradeSignal.js';
 
-export const MIN_REQUIRED_RRR = 2.0;
+export const MIN_REQUIRED_RRR = STRATEGY_CONFIG.risk.tier1MinRrr;
 
 export interface RiskEngineInput {
   side: SignalSide;
@@ -50,20 +51,40 @@ export interface RiskValidationResult {
  */
 export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult {
   const entry = roundPrice(input.side === 'BUY' ? input.ask : input.bid, 2);
-  const atrBuffer = roundPrice(Math.max(0.5, input.atr14 * 0.5), 2);
+  const atrBuffer = roundPrice(
+    Math.max(
+      STRATEGY_CONFIG.risk.slMinBufferUsd,
+      input.atr14 * STRATEGY_CONFIG.risk.slAtrBufferMultiplier
+    ),
+    2
+  );
 
   let stopLoss: number;
   if (input.side === 'BUY') {
     if (input.supportLevel !== null && input.supportLevel < entry) {
       stopLoss = roundPrice(input.supportLevel - atrBuffer, 2);
     } else {
-      stopLoss = roundPrice(entry - Math.max(input.atr14 * 1.5, 2.0), 2);
+      stopLoss = roundPrice(
+        entry -
+          Math.max(
+            input.atr14 * STRATEGY_CONFIG.risk.slFallbackAtrMultiplier,
+            STRATEGY_CONFIG.risk.slFallbackMinUsd
+          ),
+        2
+      );
     }
   } else {
     if (input.resistanceLevel !== null && input.resistanceLevel > entry) {
       stopLoss = roundPrice(input.resistanceLevel + atrBuffer, 2);
     } else {
-      stopLoss = roundPrice(entry + Math.max(input.atr14 * 1.5, 2.0), 2);
+      stopLoss = roundPrice(
+        entry +
+          Math.max(
+            input.atr14 * STRATEGY_CONFIG.risk.slFallbackAtrMultiplier,
+            STRATEGY_CONFIG.risk.slFallbackMinUsd
+          ),
+        2
+      );
     }
   }
 
@@ -97,8 +118,8 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
   const takeProfit1 = input.customTp1Price !== undefined ? roundPrice(input.customTp1Price, 2) : defaultTp1;
   const takeProfit2 =
     input.side === 'BUY'
-      ? roundPrice(entry + slDistanceUsd * 3.0, 2)
-      : roundPrice(entry - slDistanceUsd * 3.0, 2);
+      ? roundPrice(entry + slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2)
+      : roundPrice(entry - slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
 
   const tp1Distance =
     input.side === 'BUY' ? takeProfit1 - entry : entry - takeProfit1;

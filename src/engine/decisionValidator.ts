@@ -1,5 +1,11 @@
+import {
+  formatNewsBlackoutAlertMessage,
+  formatWaitRetestAlertMessage,
+} from '../bot/formatters.js';
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
+import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 import { CalendarCheckResult, EconomicCalendarService } from './economicCalendar.js';
 import { evaluateFundamental, FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
@@ -221,7 +227,13 @@ function buildRetestPlan(params: {
   maxLot?: number;
   lotStep?: number;
 }): RetestPlan {
-  const atrBuffer = roundPrice(Math.max(0.5, params.technical.atr14 * 0.5), 2);
+  const atrBuffer = roundPrice(
+    Math.max(
+      STRATEGY_CONFIG.risk.slMinBufferUsd,
+      params.technical.atr14 * STRATEGY_CONFIG.risk.slAtrBufferMultiplier
+    ),
+    2
+  );
 
   if (params.side === 'SELL') {
     const swingHigh = roundPrice(
@@ -233,13 +245,13 @@ function buildRetestPlan(params: {
       2
     );
     const range = Math.max(params.technical.atr14, swingHigh - swingLow);
-    const zoneLow = roundPrice(swingLow + range * 0.382, 2);
-    const zoneHigh = roundPrice(swingLow + range * 0.618, 2);
+    const zoneLow = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibLow, 2);
+    const zoneHigh = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibHigh, 2);
     const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, 2);
     const stopLoss = roundPrice(swingHigh + atrBuffer, 2);
-    const slDist = roundPrice(Math.max(0.5, stopLoss - idealEntry), 2);
-    const takeProfit1 = roundPrice(idealEntry - slDist * 2.0, 2);
-    const takeProfit2 = roundPrice(idealEntry - slDist * 3.0, 2);
+    const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, stopLoss - idealEntry), 2);
+    const takeProfit1 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tier1MinRrr, 2);
+    const takeProfit2 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
     const lotCalc = calculateLotSize({
       equityUsd: params.equityUsd,
       riskPercent: params.riskPercent,
@@ -258,7 +270,7 @@ function buildRetestPlan(params: {
       stopLoss,
       takeProfit1,
       takeProfit2,
-      projectedRrr: 2.0,
+      projectedRrr: STRATEGY_CONFIG.risk.tier1MinRrr,
       recommendedLot: lotCalc.recommendedLot,
       riskPercent: params.riskPercent,
       reason:
@@ -275,13 +287,13 @@ function buildRetestPlan(params: {
     2
   );
   const range = Math.max(params.technical.atr14, swingHigh - swingLow);
-  const zoneHigh = roundPrice(swingHigh - range * 0.382, 2);
-  const zoneLow = roundPrice(swingHigh - range * 0.618, 2);
+  const zoneHigh = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibLow, 2);
+  const zoneLow = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibHigh, 2);
   const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, 2);
   const stopLoss = roundPrice(swingLow - atrBuffer, 2);
-  const slDist = roundPrice(Math.max(0.5, idealEntry - stopLoss), 2);
-  const takeProfit1 = roundPrice(idealEntry + slDist * 2.0, 2);
-  const takeProfit2 = roundPrice(idealEntry + slDist * 3.0, 2);
+  const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, idealEntry - stopLoss), 2);
+  const takeProfit1 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tier1MinRrr, 2);
+  const takeProfit2 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
   const lotCalc = calculateLotSize({
     equityUsd: params.equityUsd,
     riskPercent: params.riskPercent,
@@ -300,7 +312,7 @@ function buildRetestPlan(params: {
     stopLoss,
     takeProfit1,
     takeProfit2,
-    projectedRrr: 2.0,
+    projectedRrr: STRATEGY_CONFIG.risk.tier1MinRrr,
     recommendedLot: lotCalc.recommendedLot,
     riskPercent: params.riskPercent,
     reason:
@@ -308,11 +320,23 @@ function buildRetestPlan(params: {
   };
 }
 
+interface PersistedSignalGuardState {
+  lastEvaluatedCandleTimeMs: number | null;
+  lastSignalEmittedAtMs: number | null;
+  lastNotifiedBlackoutId: string | null;
+  lastNotifiedRetestCandleTimeMs: number | null;
+  lastNotifiedRetestSide: SignalSide | null;
+  lastNotifiedRetestAtMs: number | null;
+}
+
+const SIGNAL_GUARD_KEY = 'signal_guard';
+
 export class DecisionValidator {
   private readonly dxyProvider: DxyProvider;
   private readonly macroStore: MacroContextStore;
   private readonly calendarService: EconomicCalendarService;
   private readonly strategyModeStore?: StrategyModeStore;
+  private readonly stateStore?: SqliteStateStore;
   private readonly defaultMode: StrategyMode;
   private readonly cooldownMs: number;
   private lastEvaluatedCandleTimeMs: number | null = null;
@@ -327,6 +351,7 @@ export class DecisionValidator {
     macroStore: MacroContextStore;
     calendarService: EconomicCalendarService;
     strategyModeStore?: StrategyModeStore;
+    stateStore?: SqliteStateStore;
     defaultMode?: StrategyMode;
     cooldownMinutes: number;
   }) {
@@ -334,8 +359,42 @@ export class DecisionValidator {
     this.macroStore = params.macroStore;
     this.calendarService = params.calendarService;
     this.strategyModeStore = params.strategyModeStore;
+    this.stateStore = params.stateStore;
     this.defaultMode = params.defaultMode ?? 'balanced';
     this.cooldownMs = params.cooldownMinutes * 60 * 1000;
+
+    const saved = this.stateStore?.getJson<Partial<PersistedSignalGuardState>>(SIGNAL_GUARD_KEY);
+    if (saved) {
+      this.lastEvaluatedCandleTimeMs =
+        typeof saved.lastEvaluatedCandleTimeMs === 'number'
+          ? saved.lastEvaluatedCandleTimeMs
+          : null;
+      this.lastSignalEmittedAtMs =
+        typeof saved.lastSignalEmittedAtMs === 'number' ? saved.lastSignalEmittedAtMs : null;
+      this.lastNotifiedBlackoutId =
+        typeof saved.lastNotifiedBlackoutId === 'string' ? saved.lastNotifiedBlackoutId : null;
+      this.lastNotifiedRetestCandleTimeMs =
+        typeof saved.lastNotifiedRetestCandleTimeMs === 'number'
+          ? saved.lastNotifiedRetestCandleTimeMs
+          : null;
+      this.lastNotifiedRetestSide =
+        saved.lastNotifiedRetestSide === 'BUY' || saved.lastNotifiedRetestSide === 'SELL'
+          ? saved.lastNotifiedRetestSide
+          : null;
+      this.lastNotifiedRetestAtMs =
+        typeof saved.lastNotifiedRetestAtMs === 'number' ? saved.lastNotifiedRetestAtMs : null;
+    }
+  }
+
+  private persistGuardState(): void {
+    this.stateStore?.setJson<PersistedSignalGuardState>(SIGNAL_GUARD_KEY, {
+      lastEvaluatedCandleTimeMs: this.lastEvaluatedCandleTimeMs,
+      lastSignalEmittedAtMs: this.lastSignalEmittedAtMs,
+      lastNotifiedBlackoutId: this.lastNotifiedBlackoutId,
+      lastNotifiedRetestCandleTimeMs: this.lastNotifiedRetestCandleTimeMs,
+      lastNotifiedRetestSide: this.lastNotifiedRetestSide,
+      lastNotifiedRetestAtMs: this.lastNotifiedRetestAtMs,
+    });
   }
 
   public getActiveStrategyMode(): StrategyMode {
@@ -405,7 +464,7 @@ export class DecisionValidator {
         minLot: input.minLot,
         maxLot: input.maxLot,
         lotStep: input.lotStep,
-        minRequiredRrr: 2.0,
+        minRequiredRrr: STRATEGY_CONFIG.risk.tier1MinRrr,
       });
     }
 
@@ -437,7 +496,10 @@ export class DecisionValidator {
       isCounterTrendD1 =
         (tier2Side === 'SELL' && technical.d1Structure.trend === 'UPTREND') ||
         (tier2Side === 'BUY' && technical.d1Structure.trend === 'DOWNTREND');
-      effectiveRiskPercent = roundPrice(input.riskPercent * 0.5, 2);
+      effectiveRiskPercent = roundPrice(
+        input.riskPercent * STRATEGY_CONFIG.risk.tier2RiskMultiplier,
+        2
+      );
 
       const anchorLevel =
         tier2Side === 'SELL'
@@ -459,7 +521,7 @@ export class DecisionValidator {
           : Math.max(0, input.tick.ask - anchorLevel);
       const retestProximityLimit = Math.max(
         technical.sr.zoneTolerance * 2,
-        technical.atr14 * 1.25
+        technical.atr14 * STRATEGY_CONFIG.retest.proximityAtrMultiplier
       );
       isOverextended = distanceFromAnchor > retestProximityLimit;
 
@@ -481,7 +543,7 @@ export class DecisionValidator {
         minLot: input.minLot,
         maxLot: input.maxLot,
         lotStep: input.lotStep,
-        minRequiredRrr: 1.5,
+        minRequiredRrr: STRATEGY_CONFIG.risk.tier2MinRrr,
       });
 
       const rsiExtremeBlocked =
@@ -623,9 +685,14 @@ export class DecisionValidator {
       risk.passed &&
       !isOverextended;
 
-    if (hardGuardrailsOk && evaluatedSide && risk && confluenceScore.total >= 60) {
+    if (
+      hardGuardrailsOk &&
+      evaluatedSide &&
+      risk &&
+      confluenceScore.total >= STRATEGY_CONFIG.confluence.minScore
+    ) {
       if (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && strategyMode === 'balanced')) {
-        const isStrong = confluenceScore.total >= 75;
+        const isStrong = confluenceScore.total >= STRATEGY_CONFIG.confluence.strongScore;
         if (tier === 'TIER_1_SWING' && !isStrong) {
           // Tier 1 requires high confluence (>= 75 or all Tier 1 gates passed -> score is >= 80)
           decision = 'WAIT_AND_SEE';
@@ -719,18 +786,18 @@ export class DecisionValidator {
 
     const validation = await this.validate(input);
 
+    let guardDirty = false;
+
     let blackoutAlertMessage: string | null = null;
     if (validation.isNewsBlackout && validation.calendar.activeBlackoutEvents.length > 0) {
       const event = validation.calendar.activeBlackoutEvents[0];
       if (this.lastNotifiedBlackoutId !== event.id) {
         this.lastNotifiedBlackoutId = event.id;
-        blackoutAlertMessage = [
-          '⚠️ <b>NEWS BLACKOUT — PERINGATAN VOLATILITAS XAU/USD</b>',
-          '',
-          `• Berita High-Impact USD: <b>${event.title}</b>`,
-          `• Jadwal Rilis: <b>${event.timeWib}</b>`,
-          '• Status: Sinyal BUY/SELL ditahan sementara (±30 menit sekitar rilis berita).',
-        ].join('\n');
+        guardDirty = true;
+        blackoutAlertMessage = formatNewsBlackoutAlertMessage({
+          title: event.title,
+          timeWib: event.timeWib,
+        });
       }
     }
 
@@ -753,19 +820,29 @@ export class DecisionValidator {
         this.lastNotifiedRetestCandleTimeMs = latestClosed.timeMs;
         this.lastNotifiedRetestSide = rp.side;
         this.lastNotifiedRetestAtMs = nowMs;
-        retestAlertMessage = [
-          `⏳ <b>WAIT RETEST (${rp.side} ON PULLBACK) — ${input.symbol}</b>`,
-          `<code>[MODE: ${validation.strategyMode.toUpperCase()} • SCORE ${validation.confluenceScore.total}/100]</code>`,
-          '',
-          `• Harga Saat Ini: <b>${input.tick.bid.toFixed(2)}</b> / <b>${input.tick.ask.toFixed(2)}</b>`,
-          `• Zona Entry Ideal (38.2%–61.8%): <b>${rp.zoneLow.toFixed(2)} – ${rp.zoneHigh.toFixed(2)}</b>`,
-          `• Proyeksi SL: <code>${rp.stopLoss.toFixed(2)}</code> | TP1 (1:2): <code>${rp.takeProfit1.toFixed(2)}</code> | Lot (${rp.riskPercent}%): <code>${rp.recommendedLot.toFixed(2)}</code>`,
-          `• Catatan: ${rp.reason}`,
-        ].join('\n');
+        guardDirty = true;
+        retestAlertMessage = formatWaitRetestAlertMessage({
+          symbol: input.symbol,
+          strategyMode: validation.strategyMode,
+          confluenceScoreTotal: validation.confluenceScore.total,
+          bid: input.tick.bid,
+          ask: input.tick.ask,
+          side: rp.side,
+          zoneLow: rp.zoneLow,
+          zoneHigh: rp.zoneHigh,
+          stopLoss: rp.stopLoss,
+          takeProfit1: rp.takeProfit1,
+          riskPercent: rp.riskPercent,
+          recommendedLot: rp.recommendedLot,
+          reason: rp.reason,
+        });
       }
     }
 
     if (!validation.signal || !latestClosed) {
+      if (guardDirty) {
+        this.persistGuardState();
+      }
       return {
         validation,
         emittedSignal: null,
@@ -779,6 +856,9 @@ export class DecisionValidator {
     }
 
     if (this.lastEvaluatedCandleTimeMs === latestClosed.timeMs) {
+      if (guardDirty) {
+        this.persistGuardState();
+      }
       return {
         validation,
         emittedSignal: null,
@@ -792,6 +872,9 @@ export class DecisionValidator {
       this.lastSignalEmittedAtMs !== null &&
       nowMs - this.lastSignalEmittedAtMs < this.cooldownMs
     ) {
+      if (guardDirty) {
+        this.persistGuardState();
+      }
       return {
         validation,
         emittedSignal: null,
@@ -803,6 +886,7 @@ export class DecisionValidator {
 
     this.lastEvaluatedCandleTimeMs = latestClosed.timeMs;
     this.lastSignalEmittedAtMs = nowMs;
+    this.persistGuardState();
 
     return {
       validation,
@@ -819,161 +903,6 @@ export class DecisionValidator {
     this.lastNotifiedRetestCandleTimeMs = null;
     this.lastNotifiedRetestSide = null;
     this.lastNotifiedRetestAtMs = null;
+    this.persistGuardState();
   }
-}
-
-export async function createSimulated3StageDecision(params: {
-  symbol: string;
-  tick: MarketTick;
-  atr14: number;
-  equityUsd: number;
-  riskPercent: number;
-  pointSize: number;
-  contractSize?: number;
-  minLot?: number;
-  maxLot?: number;
-  lotStep?: number;
-  strategyMode?: StrategyMode;
-  dxyProvider: DxyProvider;
-  macroStore: MacroContextStore;
-}): Promise<DecisionValidationResult> {
-  const nowMs = Date.now();
-  const timestampWib = formatWibTimestamp(nowMs);
-  const dxy = await params.dxyProvider.getDxySnapshot();
-  const macro = params.macroStore.getState();
-  const fundamental = evaluateFundamental(dxy, macro);
-
-  const atr = Math.max(params.atr14, 2.0);
-  const support = roundPrice(params.tick.ask - atr * 0.8, 2);
-  const resistance = roundPrice(params.tick.ask + atr * 4.5, 2);
-
-  const risk = validateTradeRisk({
-    side: 'BUY',
-    bid: params.tick.bid,
-    ask: params.tick.ask,
-    spreadPoints: params.tick.spreadPoints,
-    maxSpreadPoints: Math.max(params.tick.spreadPoints, 50),
-    atr14: atr,
-    supportLevel: support,
-    resistanceLevel: resistance,
-    equityUsd: params.equityUsd,
-    riskPercent: params.riskPercent,
-    pointSize: params.pointSize,
-    contractSize: params.contractSize,
-    minLot: params.minLot,
-    maxLot: params.maxLot,
-    lotStep: params.lotStep,
-  });
-
-  const signal: TradeSignal = {
-    symbol: params.symbol,
-    timeframe: 'M15',
-    side: 'BUY',
-    entry: risk.entry,
-    stopLoss: risk.stopLoss,
-    takeProfit1: risk.takeProfit1,
-    takeProfit2: risk.takeProfit2,
-    rrr: risk.rrr,
-    recommendedLot: risk.recommendedLot,
-    spread: params.tick.spreadPoints,
-    reasons: [
-      '[SIMULASI TEST] 🏆 TIER 1: SWING CONFLUENCE (RISK 1%)',
-      'D1 & H4 UPTREND (HH/HL)',
-      `Zona Support H4/H1 (${support}) + Bullish Engulfing`,
-      'RSI(14) 44.2 (Zona pullback sehat)',
-      ...fundamental.reasons,
-    ],
-    timestampWib,
-    candleTimeMs: nowMs,
-  };
-
-  return {
-    decision: 'BUY',
-    decisionLabel: 'STRONG BUY',
-    strategyMode: params.strategyMode ?? 'balanced',
-    tier: 'TIER_1_SWING',
-    isCounterTrendD1: false,
-    effectiveRiskPercent: params.riskPercent,
-    confluenceScore: {
-      total: 92,
-      trendAndMacroScore: 32,
-      locationAndBosScore: 35,
-      triggerAndRsiScore: 25,
-    },
-    retestPlan: null,
-    tick: params.tick,
-    gate1Calendar: {
-      passed: true,
-      title: '1. Kalender Ekonomi',
-      detail: 'Aman (Simulasi /signal test)',
-    },
-    gate2TrendAndMacro: {
-      passed: true,
-      title: '2. Tren & Fundamental',
-      detail: `D1 & H4 UPTREND | Skor Fundamental ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`,
-    },
-    gate3EntryPoint: {
-      passed: true,
-      title: '3. Konfirmasi M15/H1',
-      detail: `Support ${support} + Bullish Engulfing + RSI(14) 44.2`,
-    },
-    gate4Risk: {
-      passed: true,
-      title: '4. Risk & Spread',
-      detail: `Spread ${params.tick.spreadPoints} pts | RRR 1:${risk.rrr.toFixed(1)} | Lot ${risk.recommendedLot.toFixed(2)}`,
-    },
-    technical: {
-      d1Structure: { trend: 'UPTREND', label: 'UPTREND (HH & HL)', swingHighs: [], swingLows: [] },
-      h4Structure: { trend: 'UPTREND', label: 'UPTREND (HH & HL)', swingHighs: [], swingLows: [] },
-      h1Structure: { trend: 'UPTREND', label: 'UPTREND (HH & HL)', swingHighs: [], swingLows: [] },
-      overallStructure: 'UPTREND',
-      sr: {
-        supports: [support],
-        resistances: [resistance],
-        nearestSupport: support,
-        nearestResistance: resistance,
-        zoneTolerance: roundPrice(atr * 0.35, 2),
-        isAtSupport: true,
-        isAtResistance: false,
-      },
-      distanceToSupportUsd: roundPrice(params.tick.bid - support, 2),
-      distanceToResistanceUsd: roundPrice(resistance - params.tick.bid, 2),
-      atr14: atr,
-      m15Rsi14: 44.2,
-      h1Rsi14: 48.5,
-      rsiBuyValid: true,
-      rsiSellValid: false,
-      bullishPattern: 'Bullish Engulfing',
-      bearishPattern: null,
-      m15Bos: { direction: null, brokenLevel: null, detail: 'Belum ada BoS M15' },
-      impulse: {
-        side: null,
-        swingHigh: resistance,
-        swingLow: support,
-        displacementUsd: 0,
-        atrMultiple: 0,
-        isSharpRejection: false,
-        detail: 'Normal',
-      },
-      candidateSide: 'BUY',
-      tier2Direction: null,
-      tier2Reasons: [],
-      passed: true,
-      summary: `Support ${support} + Bullish Engulfing + RSI 44.2`,
-      reasons: ['D1 & H4 UPTREND (HH/HL)', `Area Support (${support})`, 'Bullish Engulfing', 'RSI(14) 44.2'],
-      failedReasons: [],
-    },
-    fundamental,
-    calendar: {
-      status: 'AMAN',
-      isBlackout: false,
-      activeBlackoutEvents: [],
-      todaysHighImpactUsdEvents: [],
-      source: 'injected',
-    },
-    risk,
-    signal,
-    isNewsBlackout: false,
-    timestampWib,
-  };
 }

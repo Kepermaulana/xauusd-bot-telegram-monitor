@@ -1,3 +1,4 @@
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import {
   calculateEMA,
   detectSupportResistance,
@@ -23,7 +24,7 @@ export class QuickChartService {
    * Builds Chart.js configuration rendered cleanly by QuickChart.io without headless browsers.
    */
   public buildChartConfig(options: ChartPayloadOptions): Record<string, unknown> {
-    const displayCount = options.displayCount ?? 55;
+    const displayCount = options.displayCount ?? STRATEGY_CONFIG.operations.quickChartDisplayCandles;
     const allCandles = options.candles;
     if (allCandles.length === 0) {
       throw new Error('Tidak ada data candle untuk membuat chart');
@@ -188,6 +189,7 @@ export class QuickChartService {
     const response = await fetch(this.baseUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(STRATEGY_CONFIG.operations.quickChartTimeoutMs),
       body: JSON.stringify({
         version: '4',
         width: 960,

@@ -1,28 +1,25 @@
-import { Bot, Context, InlineKeyboard, InputFile } from 'grammy';
+import { Bot, Context, InputFile } from 'grammy';
 import { QuickChartService } from '../chart/QuickChartService.js';
 import { AppConfig } from '../config/env.js';
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { AlertManager, TriggeredAlert } from '../engine/AlertManager.js';
-import {
-  createSimulated3StageDecision,
-  DecisionValidationResult,
-  DecisionValidator,
-} from '../engine/decisionValidator.js';
+import { createSimulated3StageDecision } from '../engine/decisionSimulator.js';
+import { DecisionValidationResult, DecisionValidator } from '../engine/decisionValidator.js';
 import { EconomicCalendarService } from '../engine/economicCalendar.js';
 import { evaluateFundamental } from '../engine/fundamentalAnalyzer.js';
+import { buildLiveAdvisory, buildMarketOverview, LiveAdvisory } from '../engine/liveAdvisory.js';
 import { FedStance, MacroContextStore, SafeHavenRisk } from '../engine/macroContextStore.js';
 import { calculateLotSize } from '../engine/RiskCalculator.js';
-import {
-  buildLiveAdvisory,
-  buildMarketOverview,
-  LiveAdvisory,
-} from '../engine/SignalEngine.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
 import { SignalDispatcher, TradeSignal } from '../engine/TradeSignal.js';
 import { calculateATR, detectSupportResistance, getLatestDefined } from '../indicators/technical.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import { FeedHealthMonitor } from '../providers/feedHealthMonitor.js';
-import { IMarketDataProvider, SymbolSpecification, Timeframe } from '../providers/IMarketDataProvider.js';
-import { createDefaultXauSpecification } from '../providers/symbolResolver.js';
+import { IMarketDataProvider, Timeframe } from '../providers/IMarketDataProvider.js';
+import { BoundedTaskQueue } from '../queue/BoundedTaskQueue.js';
+import { MarketSnapshotService } from '../services/MarketSnapshotService.js';
+import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
+import { getErrorMessage } from '../utils/errors.js';
 import { createLogger } from '../utils/logger.js';
 import { formatWibTimestamp } from '../utils/time.js';
 import {
@@ -41,13 +38,35 @@ import {
   formatStartMessage,
   formatTriggeredAlertMessage,
 } from './formatters.js';
+import {
+  buildAnalisaKeyboard,
+  buildFeedKeyboard,
+  buildLiveKeyboard,
+  buildMainKeyboard,
+  buildModeSelectKeyboard,
+  buildModeToggleKeyboard,
+  buildPriceKeyboard,
+  buildWebTerminalKeyboard,
+} from './keyboards.js';
+import { TelegramRateLimiter } from './telegramRateLimiter.js';
+import { TelegramWebhookServer } from './WebhookServer.js';
 
 const logger = createLogger('TelegramBot');
+
+interface BotRuntimeState {
+  autoSignalEnabled: boolean;
+  liveMonitorEnabled: boolean;
+  liveMessageId: number | null;
+  lastLiveUpdateMs: number;
+}
+
+const BOT_RUNTIME_KEY = 'bot_runtime';
 
 export class TelegramTradingBot {
   private readonly bot: Bot;
   private readonly config: AppConfig;
   private readonly provider: IMarketDataProvider;
+  private readonly snapshotService: MarketSnapshotService;
   private readonly chartService: QuickChartService;
   private readonly alertManager: AlertManager;
   private readonly dispatcher: SignalDispatcher;
@@ -57,6 +76,11 @@ export class TelegramTradingBot {
   private readonly calendarService: EconomicCalendarService;
   private readonly feedMonitor: FeedHealthMonitor;
   private readonly strategyModeStore: StrategyModeStore;
+  private readonly stateStore?: SqliteStateStore;
+  private readonly rateLimiter: TelegramRateLimiter;
+  private readonly taskQueue: BoundedTaskQueue;
+  private webhookServer: TelegramWebhookServer | null = null;
+
   private autoSignalEnabled = true;
   private liveMonitorEnabled: boolean;
   private liveMessageId: number | null = null;
@@ -67,6 +91,7 @@ export class TelegramTradingBot {
   constructor(params: {
     config: AppConfig;
     provider: IMarketDataProvider;
+    snapshotService?: MarketSnapshotService;
     chartService: QuickChartService;
     alertManager: AlertManager;
     dispatcher: SignalDispatcher;
@@ -76,9 +101,19 @@ export class TelegramTradingBot {
     calendarService: EconomicCalendarService;
     feedMonitor: FeedHealthMonitor;
     strategyModeStore: StrategyModeStore;
+    stateStore?: SqliteStateStore;
+    taskQueue?: BoundedTaskQueue;
   }) {
     this.config = params.config;
     this.provider = params.provider;
+    this.feedMonitor = params.feedMonitor;
+    this.snapshotService =
+      params.snapshotService ??
+      new MarketSnapshotService({
+        config: params.config,
+        provider: params.provider,
+        feedMonitor: params.feedMonitor,
+      });
     this.chartService = params.chartService;
     this.alertManager = params.alertManager;
     this.dispatcher = params.dispatcher;
@@ -86,13 +121,48 @@ export class TelegramTradingBot {
     this.dxyProvider = params.dxyProvider;
     this.macroStore = params.macroStore;
     this.calendarService = params.calendarService;
-    this.feedMonitor = params.feedMonitor;
     this.strategyModeStore = params.strategyModeStore;
+    this.stateStore = params.stateStore;
+    this.taskQueue =
+      params.taskQueue ??
+      new BoundedTaskQueue({ concurrency: 2, maxQueueSize: 20, defaultTimeoutMs: 20_000 });
     this.liveMonitorEnabled = params.config.liveMonitorEnabled;
+
+    const savedRuntime = this.stateStore?.getJson<Partial<BotRuntimeState>>(BOT_RUNTIME_KEY);
+    if (savedRuntime) {
+      if (typeof savedRuntime.autoSignalEnabled === 'boolean') {
+        this.autoSignalEnabled = savedRuntime.autoSignalEnabled;
+      }
+      if (typeof savedRuntime.liveMonitorEnabled === 'boolean') {
+        this.liveMonitorEnabled = savedRuntime.liveMonitorEnabled;
+      }
+      if (typeof savedRuntime.liveMessageId === 'number') {
+        this.liveMessageId = savedRuntime.liveMessageId;
+      }
+      if (typeof savedRuntime.lastLiveUpdateMs === 'number') {
+        this.lastLiveUpdateMs = savedRuntime.lastLiveUpdateMs;
+      }
+    }
+
+    this.rateLimiter = new TelegramRateLimiter();
     this.bot = new Bot(params.config.telegramBotToken);
+    this.bot.api.config.use(this.rateLimiter.createTransformer());
 
     this.registerSecurityMiddleware();
     this.registerCommandsAndCallbacks();
+  }
+
+  private persistRuntimeState(): void {
+    this.stateStore?.setJson<BotRuntimeState>(BOT_RUNTIME_KEY, {
+      autoSignalEnabled: this.autoSignalEnabled,
+      liveMonitorEnabled: this.liveMonitorEnabled,
+      liveMessageId: this.liveMessageId,
+      lastLiveUpdateMs: this.lastLiveUpdateMs,
+    });
+  }
+
+  public getGrammyBot(): Bot {
+    return this.bot;
   }
 
   public isAutoSignalEnabled(): boolean {
@@ -105,7 +175,16 @@ export class TelegramTradingBot {
 
   public async start(): Promise<void> {
     this.bot.catch((err) => {
-      logger.error('Grammy unhandled error', { message: err.message });
+      const update = err.ctx?.update;
+      const updateKeys = update
+        ? Object.keys(update).filter((k) => k !== 'update_id')
+        : [];
+      logger.error('Grammy unhandled error', {
+        updateId: update?.update_id,
+        updateType: updateKeys.join(',') || 'unknown',
+        message: getErrorMessage(err.error),
+        stack: err.error instanceof Error ? err.error.stack : undefined,
+      });
     });
 
     await this.bot.api.setMyCommands([
@@ -128,79 +207,103 @@ export class TelegramTradingBot {
     ]);
     logger.info('Menu perintah Telegram (setMyCommands) berhasil didaftarkan');
 
+    if (this.config.telegramTransport === 'webhook') {
+      await this.bot.init();
+      this.webhookServer = new TelegramWebhookServer({
+        host: this.config.webhookHost,
+        port: this.config.webhookPort,
+        path: this.config.webhookPath,
+        secretToken: this.config.webhookSecretToken ?? '',
+        onUpdate: async (update) => {
+          await this.bot.handleUpdate(update);
+        },
+      });
+      await this.webhookServer.start();
+      await this.sendStartupGreeting();
+      return;
+    }
+
     logger.info('Memulai Telegram Bot dengan mode Long Polling...');
-    // bot.start runs long polling asynchronously
-    void this.bot.start({
-      onStart: async (botInfo) => {
-        logger.info(`Telegram Bot @${botInfo.username} aktif (Long Polling)`);
-        try {
-          await this.bot.api.sendMessage(
-            this.config.allowedTelegramChatId,
-            formatStartMessage(
-              this.provider.name,
-              this.autoSignalEnabled,
-              this.feedMonitor.getSnapshot()
-            ),
-            {
-              parse_mode: 'HTML',
-              reply_markup: this.buildMainKeyboard(),
-            }
-          );
-          if (this.liveMonitorEnabled) {
-            await this.triggerFreshLiveMessage();
-          }
-        } catch (error) {
-          logger.warn('Gagal mengirim pesan menu awal ke Telegram', {
-            error: (error as Error).message,
-          });
+    void this.bot
+      .start({
+        onStart: async (botInfo) => {
+          logger.info(`Telegram Bot @${botInfo.username} aktif (Long Polling)`);
+          await this.sendStartupGreeting();
+        },
+      })
+      .catch((error: unknown) => {
+        logger.error('Telegram Long Polling berhenti karena error', {
+          error: getErrorMessage(error),
+        });
+      });
+  }
+
+  private async sendStartupGreeting(): Promise<void> {
+    try {
+      await this.bot.api.sendMessage(
+        this.config.allowedTelegramChatId,
+        formatStartMessage(
+          this.provider.name,
+          this.autoSignalEnabled,
+          this.feedMonitor.getSnapshot()
+        ),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildMainKeyboard(
+            this.strategyModeStore.getMode(),
+            this.config.mt5WebTerminalUrl
+          ),
         }
-      },
-    });
+      );
+      if (this.liveMonitorEnabled && this.liveMessageId === null) {
+        await this.triggerFreshLiveMessage();
+      }
+    } catch (error) {
+      logger.warn('Gagal mengirim pesan menu awal ke Telegram', {
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   public async stop(): Promise<void> {
+    await this.taskQueue.drainAndClose(5000);
+    if (this.webhookServer) {
+      await this.webhookServer.stop();
+      this.webhookServer = null;
+    }
+    this.rateLimiter.stop();
     await this.bot.stop();
     logger.info('Telegram Bot dihentikan');
   }
 
   public async sendTradeSignal(signal: TradeSignal): Promise<void> {
-    const spec = this.getBrokerSpec();
+    const spec = this.snapshotService.getBrokerSpec();
     const text = formatSignalMessage(signal, spec.pointSize, this.feedMonitor.getSnapshot());
-    const kb = new InlineKeyboard().url(
-      '🌐 Buka MT5 Web Terminal',
-      this.config.mt5WebTerminalUrl
-    );
-
     await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
       parse_mode: 'HTML',
-      reply_markup: kb,
+      reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
     });
   }
 
   public async send3StageDecision(result: DecisionValidationResult): Promise<void> {
-    const spec = this.getBrokerSpec();
+    const spec = this.snapshotService.getBrokerSpec();
     const text = format3StageSignalNotification(
       result,
       spec.pointSize,
       this.feedMonitor.getSnapshot(),
       this.config.maxSpreadPoints
     );
-    const kb = new InlineKeyboard().url(
-      '🌐 Buka MT5 Web Terminal',
-      this.config.mt5WebTerminalUrl
-    );
-
     await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
       parse_mode: 'HTML',
-      reply_markup: kb,
+      reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
     });
   }
 
   public async sendFeedAlert(htmlText: string): Promise<void> {
-    const kb = new InlineKeyboard()
-      .text('🔌 Cek Status Feed', 'cb:feed')
-      .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
-
+    const kb = buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl).text(
+      '🔌 Cek Status Feed',
+      'cb:feed'
+    );
     await this.bot.api.sendMessage(this.config.allowedTelegramChatId, htmlText, {
       parse_mode: 'HTML',
       reply_markup: kb,
@@ -208,27 +311,21 @@ export class TelegramTradingBot {
   }
 
   public async sendVolatilityAlert(htmlText: string): Promise<void> {
-    const kb = new InlineKeyboard().url(
-      '🌐 Buka MT5 Web Terminal',
-      this.config.mt5WebTerminalUrl
-    );
     await this.bot.api.sendMessage(this.config.allowedTelegramChatId, htmlText, {
       parse_mode: 'HTML',
-      reply_markup: kb,
+      reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
     });
   }
 
   public async sendTriggeredAlert(triggered: TriggeredAlert): Promise<void> {
-    const text = formatTriggeredAlertMessage(triggered);
-    const kb = new InlineKeyboard().url(
-      '🌐 Buka MT5 Web Terminal',
-      this.config.mt5WebTerminalUrl
+    await this.bot.api.sendMessage(
+      this.config.allowedTelegramChatId,
+      formatTriggeredAlertMessage(triggered),
+      {
+        parse_mode: 'HTML',
+        reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
+      }
     );
-
-    await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
-      parse_mode: 'HTML',
-      reply_markup: kb,
-    });
   }
 
   public async syncLiveMonitor(advisory: LiveAdvisory, forceNewMessage = false): Promise<void> {
@@ -238,7 +335,7 @@ export class TelegramTradingBot {
 
     const nowMs = Date.now();
     if (!forceNewMessage) {
-      if (nowMs < this.rateLimitUntilMs) {
+      if (nowMs < this.rateLimitUntilMs || this.rateLimiter.isRateLimited()) {
         return;
       }
       if (nowMs - this.lastLiveUpdateMs < this.config.liveUpdateIntervalMs) {
@@ -257,7 +354,7 @@ export class TelegramTradingBot {
       return;
     }
 
-    const kb = this.buildLiveKeyboard();
+    const kb = buildLiveKeyboard(this.config.mt5WebTerminalUrl);
 
     try {
       if (forceNewMessage || this.liveMessageId === null) {
@@ -279,13 +376,15 @@ export class TelegramTradingBot {
       }
       this.lastLiveText = text;
       this.lastLiveUpdateMs = nowMs;
+      this.persistRuntimeState();
     } catch (error) {
-      const msg = (error as Error).message;
+      const msg = getErrorMessage(error);
       if (msg.includes('message is not modified')) {
         return;
       }
       if (msg.includes('message to edit not found')) {
         this.liveMessageId = null;
+        this.persistRuntimeState();
         return;
       }
       const retryMatch = /retry after (\d+)/i.exec(msg);
@@ -308,6 +407,16 @@ export class TelegramTradingBot {
         });
         return;
       }
+
+      const updateId = ctx.update?.update_id;
+      if (typeof updateId === 'number' && this.stateStore) {
+        const isNew = this.stateStore.markUpdateProcessedIfNew(updateId);
+        if (!isNew) {
+          logger.debug('Update Telegram duplikat diabaikan (idempotency)', { updateId });
+          return;
+        }
+      }
+
       await next();
     });
   }
@@ -322,7 +431,10 @@ export class TelegramTradingBot {
         ),
         {
           parse_mode: 'HTML',
-          reply_markup: this.buildMainKeyboard(),
+          reply_markup: buildMainKeyboard(
+            this.strategyModeStore.getMode(),
+            this.config.mt5WebTerminalUrl
+          ),
         }
       );
     });
@@ -336,7 +448,7 @@ export class TelegramTradingBot {
     });
 
     this.bot.command('analisa', async (ctx) => {
-      await this.handleAnalisa(ctx);
+      await this.runQueuedJob(ctx, 'analisa', () => this.handleAnalisa(ctx));
     });
 
     this.bot.command('mode', async (ctx) => {
@@ -355,6 +467,7 @@ export class TelegramTradingBot {
       const sub = (ctx.match ?? '').trim().toLowerCase();
       if (sub === 'off') {
         this.liveMonitorEnabled = false;
+        this.persistRuntimeState();
         await ctx.reply('⏸️ Live Monitor Real-Time <b>DINONAKTIFKAN</b>.', {
           parse_mode: 'HTML',
         });
@@ -362,6 +475,7 @@ export class TelegramTradingBot {
       }
       if (sub === 'on' || sub === '') {
         this.liveMonitorEnabled = true;
+        this.persistRuntimeState();
         await this.triggerFreshLiveMessage();
         return;
       }
@@ -374,7 +488,7 @@ export class TelegramTradingBot {
     this.bot.command('chart', async (ctx) => {
       const arg = (ctx.match ?? '').trim().toUpperCase();
       const tf: Timeframe = arg === 'H1' || arg === 'H4' ? arg : 'M15';
-      await this.handleChart(ctx, tf);
+      await this.runQueuedJob(ctx, `chart:${tf}`, () => this.handleChart(ctx, tf));
     });
 
     this.bot.command('setalert', async (ctx) => {
@@ -396,8 +510,7 @@ export class TelegramTradingBot {
     });
 
     this.bot.command('alerts', async (ctx) => {
-      const alerts = this.alertManager.listAlerts();
-      await ctx.reply(formatAlertsList(alerts), { parse_mode: 'HTML' });
+      await ctx.reply(formatAlertsList(this.alertManager.listAlerts()), { parse_mode: 'HTML' });
     });
 
     this.bot.command('delalert', async (ctx) => {
@@ -415,68 +528,182 @@ export class TelegramTradingBot {
     });
 
     this.bot.command('risk', async (ctx) => {
-      const parts = (ctx.match ?? '').trim().split(/\s+/).filter(Boolean);
-      const equityUsd = Number(parts[0]);
-      const riskPercent = parts[1] !== undefined ? Number(parts[1]) : this.config.defaultRiskPercent;
+      await this.handleRisk(ctx, (ctx.match ?? '').trim());
+    });
 
-      if (!Number.isFinite(equityUsd) || equityUsd <= 0 || !Number.isFinite(riskPercent) || riskPercent <= 0) {
-        await ctx.reply(
-          'Format: <code>/risk &lt;modal_usd&gt; [risk_persen]</code>\nContoh: <code>/risk 1000 1</code>',
-          { parse_mode: 'HTML' }
-        );
-        return;
-      }
+    this.bot.command('signal', async (ctx) => {
+      await this.handleSignalCommand(ctx, (ctx.match ?? '').trim().toLowerCase());
+    });
 
-      const m15 = await this.provider.getCandles('M15', 80);
-      const atr = getLatestDefined(calculateATR(m15, 14)) ?? 2.0;
-      const slDistance = atr * 1.5;
-      const spec = this.getBrokerSpec();
-      const calc = calculateLotSize({
-        equityUsd,
-        riskPercent,
-        slDistancePrice: slDistance,
-        contractSize: spec.contractSize,
-        minLot: spec.minVolume,
-        maxLot: spec.maxVolume,
-        lotStep: spec.volumeStep,
+    // Safe read-only inline callbacks (NO trading execution callbacks)
+    this.bot.callbackQuery('cb:feed', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Memeriksa status feed...' });
+      await this.handleFeed(ctx);
+    });
+
+    this.bot.callbackQuery('cb:analisa', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Menjalankan analisa 3 tahap...' });
+      await this.runQueuedJob(ctx, 'cb:analisa', () => this.handleAnalisa(ctx));
+    });
+
+    this.bot.callbackQuery('cb:mode:toggle', async (ctx) => {
+      const current = this.strategyModeStore.getMode();
+      const next: StrategyMode = current === 'balanced' ? 'strict' : 'balanced';
+      const state = this.strategyModeStore.setMode(next);
+      await ctx.answerCallbackQuery({ text: `Mode diubah ke ${next.toUpperCase()}` });
+      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+        parse_mode: 'HTML',
+        reply_markup: buildMainKeyboard(state.mode, this.config.mt5WebTerminalUrl),
       });
+    });
 
+    this.bot.callbackQuery(/^cb:mode:(strict|balanced)$/, async (ctx) => {
+      const target = ctx.match[1] as StrategyMode;
+      const state = this.strategyModeStore.setMode(target);
+      await ctx.answerCallbackQuery({ text: `Mode aktif: ${target.toUpperCase()}` });
+      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+        parse_mode: 'HTML',
+        reply_markup: buildMainKeyboard(state.mode, this.config.mt5WebTerminalUrl),
+      });
+    });
+
+    this.bot.callbackQuery('cb:news', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await this.handleNews(ctx);
+    });
+
+    this.bot.callbackQuery('cb:macro', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await this.handleMacro(ctx, '');
+    });
+
+    this.bot.callbackQuery('cb:live:on', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Mengaktifkan Live Monitor...' });
+      this.liveMonitorEnabled = true;
+      this.persistRuntimeState();
+      await this.triggerFreshLiveMessage();
+    });
+
+    this.bot.callbackQuery('cb:live:off', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Live Monitor dimatikan' });
+      this.liveMonitorEnabled = false;
+      this.persistRuntimeState();
       await ctx.reply(
-        formatRiskMessage(
-          equityUsd,
-          riskPercent,
-          atr,
-          spec.pointSize,
-          calc,
-          spec.contractSize,
-          spec.symbol
-        ),
+        '⏸️ Live Monitor Real-Time dihentikan. Kirim <code>/live on</code> untuk menyalakan lagi.',
         { parse_mode: 'HTML' }
       );
     });
 
-    this.bot.command('signal', async (ctx) => {
-      const sub = (ctx.match ?? '').trim().toLowerCase();
-      if (sub === 'on') {
-        this.autoSignalEnabled = true;
-        await ctx.reply('🟢 Auto Signal Monitoring M15 <b>DIAKTIFKAN</b>.', {
-          parse_mode: 'HTML',
-        });
-        return;
-      }
-      if (sub === 'off') {
-        this.autoSignalEnabled = false;
-        await ctx.reply('⚪ Auto Signal Monitoring M15 <b>DINONAKTIFKAN</b>.', {
-          parse_mode: 'HTML',
-        });
-        return;
-      }
-      if (sub === 'test') {
-        const tick = await this.fetchTrackedTick();
+    this.bot.callbackQuery('cb:price', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await this.handlePrice(ctx);
+    });
+
+    this.bot.callbackQuery(/^cb:chart:(M15|H1|H4)$/, async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Menyiapkan chart...' });
+      const tf = ctx.match[1] as Timeframe;
+      await this.runQueuedJob(ctx, `cb:chart:${tf}`, () => this.handleChart(ctx, tf));
+    });
+
+    this.bot.callbackQuery('cb:alerts', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(formatAlertsList(this.alertManager.listAlerts()), { parse_mode: 'HTML' });
+    });
+
+    this.bot.callbackQuery('cb:risk_help', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      await ctx.reply(
+        '🧮 Gunakan perintah:\n<code>/risk &lt;modal_usd&gt; [risk_persen]</code>\nContoh: <code>/risk 1000 1</code> (default risk 1%, Contract Size 100 oz/lot)',
+        { parse_mode: 'HTML' }
+      );
+    });
+  }
+
+  private async runQueuedJob(ctx: Context, name: string, fn: () => Promise<void>): Promise<void> {
+    try {
+      await this.taskQueue.enqueue(name, fn);
+    } catch (error) {
+      logger.warn(`Queued job ${name} gagal`, { error: getErrorMessage(error) });
+      await ctx
+        .reply(`⚠️ Sistem sedang sibuk/timeout saat memproses ${name}: ${getErrorMessage(error)}`)
+        .catch(() => undefined);
+    }
+  }
+
+  private async handleRisk(ctx: Context, rawArg: string): Promise<void> {
+    const parts = rawArg.split(/\s+/).filter(Boolean);
+    const equityUsd = Number(parts[0]);
+    const riskPercent =
+      parts[1] !== undefined ? Number(parts[1]) : this.config.defaultRiskPercent;
+
+    if (
+      !Number.isFinite(equityUsd) ||
+      equityUsd <= 0 ||
+      !Number.isFinite(riskPercent) ||
+      riskPercent <= 0
+    ) {
+      await ctx.reply(
+        'Format: <code>/risk &lt;modal_usd&gt; [risk_persen]</code>\nContoh: <code>/risk 1000 1</code>',
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+
+    const m15 = await this.provider.getCandles('M15', 80);
+    const atr =
+      getLatestDefined(calculateATR(m15, STRATEGY_CONFIG.indicators.atrPeriod)) ??
+      STRATEGY_CONFIG.risk.slFallbackMinUsd;
+    const slDistance = atr * STRATEGY_CONFIG.risk.slFallbackAtrMultiplier;
+    const spec = this.snapshotService.getBrokerSpec();
+    const calc = calculateLotSize({
+      equityUsd,
+      riskPercent,
+      slDistancePrice: slDistance,
+      contractSize: spec.contractSize,
+      minLot: spec.minVolume,
+      maxLot: spec.maxVolume,
+      lotStep: spec.volumeStep,
+    });
+
+    await ctx.reply(
+      formatRiskMessage(
+        equityUsd,
+        riskPercent,
+        atr,
+        spec.pointSize,
+        calc,
+        spec.contractSize,
+        spec.symbol
+      ),
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  private async handleSignalCommand(ctx: Context, sub: string): Promise<void> {
+    if (sub === 'on') {
+      this.autoSignalEnabled = true;
+      this.persistRuntimeState();
+      await ctx.reply('🟢 Auto Signal Monitoring M15 <b>DIAKTIFKAN</b>.', {
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    if (sub === 'off') {
+      this.autoSignalEnabled = false;
+      this.persistRuntimeState();
+      await ctx.reply('⚪ Auto Signal Monitoring M15 <b>DINONAKTIFKAN</b>.', {
+        parse_mode: 'HTML',
+      });
+      return;
+    }
+    if (sub === 'test') {
+      await this.runQueuedJob(ctx, 'signal:test', async () => {
+        const tick = await this.snapshotService.fetchTrackedTick();
         const m15 = await this.provider.getCandles('M15', 60);
-        const atr = getLatestDefined(calculateATR(m15, 14)) ?? 2.2;
+        const atr =
+          getLatestDefined(calculateATR(m15, STRATEGY_CONFIG.indicators.atrPeriod)) ?? 2.2;
         const account = await this.provider.getAccountInfo();
-        const spec = this.getBrokerSpec();
+        const spec = this.snapshotService.getBrokerSpec();
         const equity = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
         const simResult = await createSimulated3StageDecision({
           symbol: spec.symbol,
@@ -497,285 +724,109 @@ export class TelegramTradingBot {
           this.dispatcher.emitSignal(simResult.signal);
         }
         await this.send3StageDecision(simResult);
-        return;
-      }
-
-      await ctx.reply(
-        `Status Auto Signal: <b>${this.autoSignalEnabled ? 'ON' : 'OFF'}</b>\nGunakan: <code>/signal on</code>, <code>/signal off</code>, atau <code>/signal test</code>`,
-        { parse_mode: 'HTML' }
-      );
-    });
-
-    // Safe read-only inline callbacks (NO trading execution callbacks)
-    this.bot.callbackQuery('cb:feed', async (ctx) => {
-      await ctx.answerCallbackQuery({ text: 'Memeriksa status feed...' });
-      await this.handleFeed(ctx);
-    });
-
-    this.bot.callbackQuery('cb:analisa', async (ctx) => {
-      await ctx.answerCallbackQuery({ text: 'Menjalankan analisa 3 tahap...' });
-      await this.handleAnalisa(ctx);
-    });
-
-    this.bot.callbackQuery('cb:mode:toggle', async (ctx) => {
-      const current = this.strategyModeStore.getMode();
-      const next: StrategyMode = current === 'balanced' ? 'strict' : 'balanced';
-      const state = this.strategyModeStore.setMode(next);
-      await ctx.answerCallbackQuery({ text: `Mode diubah ke ${next.toUpperCase()}` });
-      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
-        parse_mode: 'HTML',
-        reply_markup: this.buildMainKeyboard(),
       });
-    });
+      return;
+    }
 
-    this.bot.callbackQuery(/^cb:mode:(strict|balanced)$/, async (ctx) => {
-      const target = ctx.match[1] as StrategyMode;
-      const state = this.strategyModeStore.setMode(target);
-      await ctx.answerCallbackQuery({ text: `Mode aktif: ${target.toUpperCase()}` });
-      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
-        parse_mode: 'HTML',
-        reply_markup: this.buildMainKeyboard(),
-      });
-    });
-
-    this.bot.callbackQuery('cb:news', async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await this.handleNews(ctx);
-    });
-
-    this.bot.callbackQuery('cb:macro', async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await this.handleMacro(ctx, '');
-    });
-
-    this.bot.callbackQuery('cb:live:on', async (ctx) => {
-      await ctx.answerCallbackQuery({ text: 'Mengaktifkan Live Monitor...' });
-      this.liveMonitorEnabled = true;
-      await this.triggerFreshLiveMessage();
-    });
-
-    this.bot.callbackQuery('cb:live:off', async (ctx) => {
-      await ctx.answerCallbackQuery({ text: 'Live Monitor dimatikan' });
-      this.liveMonitorEnabled = false;
-      await ctx.reply('⏸️ Live Monitor Real-Time dihentikan. Kirim <code>/live on</code> untuk menyalakan lagi.', {
-        parse_mode: 'HTML',
-      });
-    });
-
-    this.bot.callbackQuery('cb:price', async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await this.handlePrice(ctx);
-    });
-
-    this.bot.callbackQuery(/^cb:chart:(M15|H1|H4)$/, async (ctx) => {
-      await ctx.answerCallbackQuery({ text: 'Menyiapkan chart...' });
-      const tf = ctx.match[1] as Timeframe;
-      await this.handleChart(ctx, tf);
-    });
-
-    this.bot.callbackQuery('cb:alerts', async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await ctx.reply(formatAlertsList(this.alertManager.listAlerts()), {
-        parse_mode: 'HTML',
-      });
-    });
-
-    this.bot.callbackQuery('cb:risk_help', async (ctx) => {
-      await ctx.answerCallbackQuery();
-      await ctx.reply(
-        '🧮 Gunakan perintah:\n<code>/risk &lt;modal_usd&gt; [risk_persen]</code>\nContoh: <code>/risk 1000 1</code> (default risk 1%, Contract Size 100 oz/lot)',
-        { parse_mode: 'HTML' }
-      );
-    });
-  }
-
-  private buildMainKeyboard(): InlineKeyboard {
-    const modeLabel =
-      this.strategyModeStore.getMode() === 'balanced'
-        ? '⚖️ Mode: BALANCED'
-        : '🔒 Mode: STRICT';
-
-    return new InlineKeyboard()
-      .text('📊 Analisa', 'cb:analisa')
-      .text(modeLabel, 'cb:mode:toggle')
-      .text('📡 Live', 'cb:live:on')
-      .row()
-      .text('🔌 Status Feed', 'cb:feed')
-      .text('📅 News USD', 'cb:news')
-      .text('🌍 Macro', 'cb:macro')
-      .row()
-      .text('📊 Cek Harga', 'cb:price')
-      .text('📈 Chart M15', 'cb:chart:M15')
-      .text('📈 Chart H1', 'cb:chart:H1')
-      .row()
-      .text('🔔 Daftar Alert', 'cb:alerts')
-      .text('🧮 Hitung Lot', 'cb:risk_help')
-      .row()
-      .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
+    await ctx.reply(
+      `Status Auto Signal: <b>${this.autoSignalEnabled ? 'ON' : 'OFF'}</b>\nGunakan: <code>/signal on</code>, <code>/signal off</code>, atau <code>/signal test</code>`,
+      { parse_mode: 'HTML' }
+    );
   }
 
   private async handleMode(ctx: Context, rawArg: string): Promise<void> {
     const arg = rawArg.toLowerCase();
     if (arg === 'strict' || arg === 'balanced') {
       const state = this.strategyModeStore.setMode(arg);
-      const kb = new InlineKeyboard()
-        .text('📊 Jalankan /analisa', 'cb:analisa')
-        .text(arg === 'balanced' ? '🔒 Pindah ke STRICT' : '⚖️ Pindah ke BALANCED', 'cb:mode:toggle');
       await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
         parse_mode: 'HTML',
-        reply_markup: kb,
+        reply_markup: buildModeToggleKeyboard(arg),
       });
       return;
     }
 
     if (arg !== '') {
-      await ctx.reply('Format salah. Gunakan: <code>/mode strict</code> atau <code>/mode balanced</code>', {
-        parse_mode: 'HTML',
-      });
+      await ctx.reply(
+        'Format salah. Gunakan: <code>/mode strict</code> atau <code>/mode balanced</code>',
+        { parse_mode: 'HTML' }
+      );
       return;
     }
 
     const state = this.strategyModeStore.getState();
-    const kb = new InlineKeyboard()
-      .text('🔒 Set STRICT', 'cb:mode:strict')
-      .text('⚖️ Set BALANCED', 'cb:mode:balanced');
     await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
       parse_mode: 'HTML',
-      reply_markup: kb,
+      reply_markup: buildModeSelectKeyboard(),
     });
-  }
-
-  private buildLiveKeyboard(): InlineKeyboard {
-    return new InlineKeyboard()
-      .text('📊 Analisa 3 Tahap', 'cb:analisa')
-      .text('🔌 Feed', 'cb:feed')
-      .text('📈 Chart M15', 'cb:chart:M15')
-      .text('⏸️ Stop Live', 'cb:live:off')
-      .row()
-      .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
-  }
-
-  private getBrokerSpec(): SymbolSpecification {
-    const activeSym = this.provider.getActiveSymbol?.() ?? this.config.mt5Symbol;
-    return (
-      this.provider.getSymbolSpecification?.() ??
-      createDefaultXauSpecification(activeSym, this.config.symbolPoint)
-    );
-  }
-
-  private async fetchTrackedTick() {
-    const started = Date.now();
-    try {
-      const tick = await this.provider.getTick();
-      const spec = this.getBrokerSpec();
-      this.feedMonitor.recordTick({
-        timestampMs: tick.timestampMs,
-        symbol: tick.symbol,
-        spec,
-        latencyMs: Date.now() - started,
-      });
-      return tick;
-    } catch (error) {
-      this.feedMonitor.recordFailure((error as Error).message);
-      throw error;
-    }
   }
 
   private async handleFeed(ctx: Context): Promise<void> {
     const account = await this.provider.getAccountInfo().catch(() => undefined);
     const snapshot = this.feedMonitor.getSnapshot();
-    const kb = new InlineKeyboard()
-      .text('🔄 Refresh Feed', 'cb:feed')
-      .text('📊 Cek Harga', 'cb:price')
-      .row()
-      .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
-
     await ctx.reply(formatFeedStatusMessage(snapshot, account), {
       parse_mode: 'HTML',
-      reply_markup: kb,
+      reply_markup: buildFeedKeyboard(this.config.mt5WebTerminalUrl),
     });
   }
 
   private async triggerFreshLiveMessage(): Promise<void> {
     try {
-      const [tick, m15, h1, h4, account] = await Promise.all([
-        this.fetchTrackedTick(),
-        this.provider.getCandles('M15', 220),
-        this.provider.getCandles('H1', 220),
-        this.provider.getCandles('H4', 220),
-        this.provider.getAccountInfo(),
-      ]);
-      const spec = this.getBrokerSpec();
-      const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
+      const snap = await this.snapshotService.fetchLiveMonitorSnapshot();
       const advisory = buildLiveAdvisory({
-        tick,
-        m15Candles: m15,
-        h1Candles: h1,
-        h4Candles: h4,
-        equityUsd,
+        tick: snap.tick,
+        m15Candles: snap.m15,
+        h1Candles: snap.h1,
+        h4Candles: snap.h4,
+        equityUsd: snap.equityUsd,
         riskPercent: this.config.defaultRiskPercent,
-        pointSize: spec.pointSize,
+        pointSize: snap.spec.pointSize,
         maxSpreadPoints: this.config.maxSpreadPoints,
-        contractSize: spec.contractSize,
-        minLot: spec.minVolume,
-        maxLot: spec.maxVolume,
-        lotStep: spec.volumeStep,
+        contractSize: snap.spec.contractSize,
+        minLot: snap.spec.minVolume,
+        maxLot: snap.spec.maxVolume,
+        lotStep: snap.spec.volumeStep,
       });
       await this.syncLiveMonitor(advisory, true);
     } catch (error) {
-      logger.error('Gagal memicu Live Monitor', { error: (error as Error).message });
+      logger.error('Gagal memicu Live Monitor', { error: getErrorMessage(error) });
     }
   }
 
   private async handleAnalisa(ctx: Context): Promise<void> {
     try {
-      const [tick, d1, h4, h1, m15, account] = await Promise.all([
-        this.fetchTrackedTick(),
-        this.provider.getCandles('D1', 120),
-        this.provider.getCandles('H4', 240),
-        this.provider.getCandles('H1', 240),
-        this.provider.getCandles('M15', 240),
-        this.provider.getAccountInfo(),
-      ]);
-
-      const spec = this.getBrokerSpec();
-      const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
+      const snap = await this.snapshotService.fetchFullAnalysisSnapshot();
       const result = await this.decisionValidator.validate({
-        symbol: spec.symbol,
-        tick,
-        d1Candles: d1,
-        h4Candles: h4,
-        h1Candles: h1,
-        m15Candles: m15,
-        equityUsd,
+        symbol: snap.spec.symbol,
+        tick: snap.tick,
+        d1Candles: snap.d1,
+        h4Candles: snap.h4,
+        h1Candles: snap.h1,
+        m15Candles: snap.m15,
+        equityUsd: snap.equityUsd,
         riskPercent: this.config.defaultRiskPercent,
-        pointSize: spec.pointSize,
+        pointSize: snap.spec.pointSize,
         maxSpreadPoints: this.config.maxSpreadPoints,
-        contractSize: spec.contractSize,
-        minLot: spec.minVolume,
-        maxLot: spec.maxVolume,
-        lotStep: spec.volumeStep,
+        contractSize: snap.spec.contractSize,
+        minLot: snap.spec.minVolume,
+        maxLot: snap.spec.maxVolume,
+        lotStep: snap.spec.volumeStep,
       });
-
-      const kb = new InlineKeyboard()
-        .text('📈 Lihat Chart M15', 'cb:chart:M15')
-        .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
 
       await ctx.reply(
         formatAnalisaMessage(
           result,
-          spec.pointSize,
+          snap.spec.pointSize,
           this.feedMonitor.getSnapshot(),
           this.config.maxSpreadPoints
         ),
         {
           parse_mode: 'HTML',
-          reply_markup: kb,
+          reply_markup: buildAnalisaKeyboard(this.config.mt5WebTerminalUrl),
         }
       );
     } catch (error) {
-      logger.error('Gagal menjalankan /analisa', { error: (error as Error).message });
-      await ctx.reply(`⚠️ Gagal menjalankan analisa 3 tahap: ${(error as Error).message}`);
+      logger.error('Gagal menjalankan /analisa', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal menjalankan analisa 3 tahap: ${getErrorMessage(error)}`);
     }
   }
 
@@ -786,8 +837,8 @@ export class TelegramTradingBot {
         parse_mode: 'HTML',
       });
     } catch (error) {
-      logger.error('Gagal mengambil kalender ekonomi', { error: (error as Error).message });
-      await ctx.reply(`⚠️ Gagal membaca kalender ekonomi: ${(error as Error).message}`);
+      logger.error('Gagal mengambil kalender ekonomi', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal membaca kalender ekonomi: ${getErrorMessage(error)}`);
     }
   }
 
@@ -816,39 +867,24 @@ export class TelegramTradingBot {
 
   private async handlePrice(ctx: Context): Promise<void> {
     try {
-      const [tick, m15, h1, h4] = await Promise.all([
-        this.fetchTrackedTick(),
-        this.provider.getCandles('M15', 220),
-        this.provider.getCandles('H1', 220),
-        this.provider.getCandles('H4', 220),
-      ]);
-
+      const { tick, m15, h1, h4 } = await this.snapshotService.fetchPriceSnapshot();
       const overview = buildMarketOverview(tick, m15, h1, h4);
-      const kb = new InlineKeyboard()
-        .text('📈 Lihat Chart', 'cb:chart:M15')
-        .url('🌐 Buka MT5 Web Terminal', this.config.mt5WebTerminalUrl);
-
       await ctx.reply(
         formatPriceMessage(overview, this.feedMonitor.getSnapshot(), tick.timestampMs),
         {
           parse_mode: 'HTML',
-          reply_markup: kb,
+          reply_markup: buildPriceKeyboard(this.config.mt5WebTerminalUrl),
         }
       );
     } catch (error) {
-      logger.error('Gagal mengambil data /price', { error: (error as Error).message });
-      await ctx.reply(`⚠️ Gagal membaca harga market: ${(error as Error).message}`);
+      logger.error('Gagal mengambil data /price', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal membaca harga market: ${getErrorMessage(error)}`);
     }
   }
 
   private async handleChart(ctx: Context, timeframe: Timeframe): Promise<void> {
     try {
-      const [tick, candles] = await Promise.all([
-        this.fetchTrackedTick(),
-        this.provider.getCandles(timeframe, 240),
-      ]);
-
-      const spec = this.getBrokerSpec();
+      const { tick, candles, spec } = await this.snapshotService.fetchChartSnapshot(timeframe);
       const sr = detectSupportResistance(candles);
       const pngBuffer = await this.chartService.renderCandlestickPng({
         symbol: spec.symbol,
@@ -865,19 +901,14 @@ export class TelegramTradingBot {
         `🕒 ${formatWibTimestamp(tick.timestampMs)}`,
       ].join('\n');
 
-      const kb = new InlineKeyboard().url(
-        '🌐 Buka MT5 Web Terminal',
-        this.config.mt5WebTerminalUrl
-      );
-
       await ctx.replyWithPhoto(new InputFile(pngBuffer, `xauusd-${timeframe}.png`), {
         caption,
         parse_mode: 'HTML',
-        reply_markup: kb,
+        reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
       });
     } catch (error) {
-      logger.error('Gagal generate chart', { error: (error as Error).message });
-      await ctx.reply(`⚠️ Gagal membuat chart ${timeframe}: ${(error as Error).message}`);
+      logger.error('Gagal generate chart', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal membuat chart ${timeframe}: ${getErrorMessage(error)}`);
     }
   }
 }

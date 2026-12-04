@@ -1,9 +1,40 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { createLogger } from '../utils/logger.js';
+import { getErrorMessage } from '../utils/errors.js';
 import { formatWibTimestamp, WIB_TIMEZONE } from '../utils/time.js';
 
 const logger = createLogger('EconomicCalendar');
+
+const remoteCalendarItemSchema = z.object({
+  title: z.string().optional(),
+  country: z.string().optional(),
+  date: z.string().optional(),
+  impact: z.string().optional(),
+  forecast: z.string().optional(),
+  previous: z.string().optional(),
+});
+
+const remoteCalendarListSchema = z.array(remoteCalendarItemSchema);
+
+const cachedEventSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  country: z.string(),
+  impact: z.enum(['High', 'Medium', 'Low']),
+  timeMs: z.number(),
+  timeWib: z.string(),
+  forecast: z.string().optional(),
+  previous: z.string().optional(),
+});
+
+const calendarCacheSchema = z.object({
+  dateWib: z.string(),
+  fetchedAtMs: z.number(),
+  events: z.array(cachedEventSchema),
+});
 
 export interface EconomicEvent {
   id: string;
@@ -98,7 +129,7 @@ export class EconomicCalendarService {
     this.feedUrl =
       options.feedUrl ?? 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
     this.blackoutMinutes = options.blackoutMinutes ?? 30;
-    this.timeoutMs = options.timeoutMs ?? 4500;
+    this.timeoutMs = options.timeoutMs ?? STRATEGY_CONFIG.operations.calendarFetchTimeoutMs;
     this.injectedEvents = options.injectedEvents;
   }
 
@@ -114,7 +145,7 @@ export class EconomicCalendarService {
 
     const todayKey = getWibDateKey(nowMs);
     const cached = this.readCache(todayKey);
-    if (cached && nowMs - cached.fetchedAtMs < 4 * 60 * 60 * 1000) {
+    if (cached && nowMs - cached.fetchedAtMs < STRATEGY_CONFIG.operations.calendarCacheTtlMs) {
       const res = evaluateBlackoutWindow(cached.events, nowMs, this.blackoutMinutes);
       return { ...res, source: 'cache' };
     }
@@ -127,17 +158,11 @@ export class EconomicCalendarService {
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      const rawList = (await response.json()) as Array<{
-        title?: string;
-        country?: string;
-        date?: string;
-        impact?: string;
-        forecast?: string;
-        previous?: string;
-      }>;
+      const rawJson: unknown = await response.json();
+      const parsedList = remoteCalendarListSchema.parse(rawJson);
 
       const events: EconomicEvent[] = [];
-      for (const item of rawList) {
+      for (const item of parsedList) {
         const title = item.title ?? '';
         const country = item.country ?? '';
         const impact = item.impact ?? '';
@@ -162,7 +187,7 @@ export class EconomicCalendarService {
       return { ...res, source: 'remote' };
     } catch (error) {
       logger.warn('Gagal mengambil kalender ekonomi, memakai cache/fallback aman', {
-        error: (error as Error).message,
+        error: getErrorMessage(error),
       });
 
       if (cached) {
@@ -186,11 +211,11 @@ export class EconomicCalendarService {
         return null;
       }
       const raw = fs.readFileSync(this.cacheFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as CalendarCachePayload;
-      if (parsed.dateWib !== todayKey || !Array.isArray(parsed.events)) {
+      const parsed = calendarCacheSchema.safeParse(JSON.parse(raw));
+      if (!parsed.success || parsed.data.dateWib !== todayKey) {
         return null;
       }
-      return parsed;
+      return parsed.data;
     } catch {
       return null;
     }

@@ -21,6 +21,7 @@ export function createMarketDataProvider(config: AppConfig): IMarketDataProvider
         symbol: config.mt5Symbol,
         pointSize: config.symbolPoint,
         defaultEquityUsd: config.defaultEquityUsd,
+        staleSeconds: config.feedStaleSeconds,
       });
 
     case 'metaapi':
