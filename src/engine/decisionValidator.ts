@@ -569,15 +569,43 @@ export class DecisionValidator {
             ? technical.sr.nearestResistance
             : null;
 
+      const hasBearishTrigger =
+        Boolean(technical.bearishPattern) ||
+        (technical.liquiditySweep.confirmed && technical.liquiditySweep.side === 'SELL');
+      const hasBullishTrigger =
+        Boolean(technical.bullishPattern) ||
+        (technical.liquiditySweep.confirmed && technical.liquiditySweep.side === 'BUY');
+      const hasConfirmedCandleTrigger =
+        tier2Side === 'SELL' ? hasBearishTrigger : hasBullishTrigger;
+
+      // For sharp impulse continuations without a fresh rejection candle/sweep, measure extension from impulse origin
+      const effectiveOverextensionAnchor =
+        technical.impulse.isSharpRejection &&
+        technical.impulse.side === tier2Side &&
+        !hasConfirmedCandleTrigger
+          ? tier2Side === 'SELL'
+            ? Math.max(anchorLevel, technical.impulse.swingHigh)
+            : Math.min(anchorLevel, technical.impulse.swingLow)
+          : anchorLevel;
+
       const distanceFromAnchor =
         tier2Side === 'SELL'
-          ? Math.max(0, anchorLevel - input.tick.bid)
-          : Math.max(0, input.tick.ask - anchorLevel);
+          ? Math.max(0, effectiveOverextensionAnchor - input.tick.bid)
+          : Math.max(0, input.tick.ask - effectiveOverextensionAnchor);
       const retestProximityLimit = Math.max(
         technical.sr.zoneTolerance * 2,
         technical.atr14 * STRATEGY_CONFIG.retest.proximityAtrMultiplier
       );
-      isOverextended = distanceFromAnchor > retestProximityLimit;
+
+      const vwapValue = technical.vwapContext.vwap;
+      const vwapOverextended =
+        vwapValue !== null &&
+        !hasConfirmedCandleTrigger &&
+        (tier2Side === 'SELL'
+          ? vwapValue - input.tick.bid > technical.atr14 * 2.5
+          : input.tick.ask - vwapValue > technical.atr14 * 2.5);
+
+      isOverextended = distanceFromAnchor > retestProximityLimit || vwapOverextended;
 
       risk = validateTradeRisk({
         side: tier2Side,
@@ -604,15 +632,22 @@ export class DecisionValidator {
         (tier2Side === 'BUY' && technical.m15Rsi14 > 70) ||
         (tier2Side === 'SELL' && technical.m15Rsi14 < 30);
 
-      const spreadOk = input.tick.spreadPoints <= input.maxSpreadPoints;
+      const spreadOk = !tickMicrostructure.isSpreadAnomaly;
       const momentumStrong =
         technical.impulse.isSharpRejection ||
         technical.m15Bos.direction === tier2Side ||
         (technical.h4Structure.trend === (tier2Side === 'BUY' ? 'UPTREND' : 'DOWNTREND') &&
           technical.h1Structure.trend === (tier2Side === 'BUY' ? 'UPTREND' : 'DOWNTREND'));
 
-      if (!calendar.isBlackout && spreadOk && momentumStrong) {
-        if (!risk.passed || isOverextended || rsiExtremeBlocked) {
+      const h4h1Aligned =
+        technical.h4Structure.trend === (tier2Side === 'BUY' ? 'UPTREND' : 'DOWNTREND') &&
+        technical.h1Structure.trend === (tier2Side === 'BUY' ? 'UPTREND' : 'DOWNTREND');
+      const hasTriggerForDirectEntry =
+        hasConfirmedCandleTrigger ||
+        (h4h1Aligned && technical.m15Bos.direction === tier2Side);
+
+      if (!calendar.isBlackout && !session.isBlackout && spreadOk && momentumStrong) {
+        if (!risk.passed || isOverextended || rsiExtremeBlocked || !hasTriggerForDirectEntry) {
           retestPlan = buildRetestPlan({
             side: tier2Side,
             tick: input.tick,

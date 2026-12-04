@@ -512,4 +512,65 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('prevents inverted S/R and blocks overextended sharp-drop SELL without candle/sweep confirmation (routes to WAIT_RETEST)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-antichase-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    const modeStore = new StrategyModeStore(path.join(tmpDir, 'mode.json'));
+    modeStore.setMode('balanced');
+
+    const nowMs = Date.parse('2026-12-04T08:50:00Z'); // 15:50 WIB London Killzone
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      strategyModeStore: modeStore,
+      cooldownMinutes: 30,
+    });
+
+    const d1 = makeSwingWave(50, 3850, -3.0, TIMEFRAME_MS.D1, 10);
+    // Sideways H4 & H1 with a broken pivot high around 3636.39 and pivot low around 3637.62
+    const h4 = makeSwingWave(60, 3640, 0.0, TIMEFRAME_MS.H4, 15);
+    const h1 = makeSwingWave(80, 3640, 0.0, TIMEFRAME_MS.H1, 10);
+    h1[72] = { timeMs: h1[72].timeMs, open: 3639, high: 3640, low: 3637.62, close: 3638.5, volume: 400 };
+    h1[75] = { timeMs: h1[75].timeMs, open: 3635, high: 3636.39, low: 3634.0, close: 3635.2, volume: 400 };
+
+    // M15 sharp drop from 3691.68 down to 3630.62, bouncing slightly to 3637.12 with NO bearish pattern
+    const m15 = makeSwingWave(80, 3690, 0.0, TIMEFRAME_MS.M15, 2.0);
+    m15[74] = { timeMs: m15[74].timeMs, open: 3685, high: 3691.68, low: 3680, close: 3682, volume: 600 };
+    m15[75] = { timeMs: m15[75].timeMs, open: 3682, high: 3683, low: 3660, close: 3662, volume: 900 };
+    m15[76] = { timeMs: m15[76].timeMs, open: 3662, high: 3663, low: 3640, close: 3642, volume: 900 };
+    m15[77] = { timeMs: m15[77].timeMs, open: 3642, high: 3643, low: 3630.62, close: 3632, volume: 950 };
+    // Last closed candle is small bullish bounce (no bearish pattern)
+    m15[78] = { timeMs: m15[78].timeMs, open: 3632, high: 3638.0, low: 3631.5, close: 3637.1, volume: 500 };
+    m15[79] = { timeMs: m15[79].timeMs, open: 3637.1, high: 3637.5, low: 3636.8, close: 3637.12, volume: 100 };
+
+    const res = await validator.validate({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3637.12, ask: 3637.35, spreadPoints: 23, timestampMs: nowMs },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+
+    // S/R must never be inverted
+    if (res.technical.sr.nearestSupport !== null) {
+      expect(res.technical.sr.nearestSupport).toBeLessThanOrEqual(3637.12);
+    }
+    if (res.technical.sr.nearestResistance !== null) {
+      expect(res.technical.sr.nearestResistance).toBeGreaterThanOrEqual(3637.12);
+    }
+
+    // Must NOT fire direct SELL / STRONG SELL without trigger after -61 USD drop
+    expect(res.decision).toBe('WAIT_RETEST');
+    expect(res.signal).toBeNull();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

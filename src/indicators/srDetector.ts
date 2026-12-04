@@ -86,14 +86,18 @@ export function detectH4H1SupportResistance(params: {
   const allLows = [...h4Pivots.lows, ...h1Pivots.lows];
 
   const clusteredSupports = clusterPivotLevels(
-    allLows.filter((lvl) => lvl <= params.referencePrice + zoneTolerance),
+    allLows.filter((lvl) => lvl <= params.referencePrice),
     clusterRadius
-  ).sort((a, b) => b - a);
+  )
+    .filter((lvl) => lvl <= params.referencePrice)
+    .sort((a, b) => b - a);
 
   const clusteredResistances = clusterPivotLevels(
-    allHighs.filter((lvl) => lvl >= params.referencePrice - zoneTolerance),
+    allHighs.filter((lvl) => lvl >= params.referencePrice),
     clusterRadius
-  ).sort((a, b) => a - b);
+  )
+    .filter((lvl) => lvl >= params.referencePrice)
+    .sort((a, b) => a - b);
 
   const nearestSupport = clusteredSupports[0] ?? null;
   const nearestResistance = clusteredResistances[0] ?? null;
