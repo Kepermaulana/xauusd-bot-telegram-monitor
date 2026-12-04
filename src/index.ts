@@ -9,6 +9,7 @@ import { STRATEGY_CONFIG } from './config/strategyConfig.js';
 import { AlertManager } from './engine/AlertManager.js';
 import { DecisionValidator } from './engine/decisionValidator.js';
 import { EconomicCalendarService } from './engine/economicCalendar.js';
+import { evaluateFundamental } from './engine/fundamentalAnalyzer.js';
 import { buildLiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
 import { SessionReminderTracker } from './engine/sessionReminder.js';
@@ -176,6 +177,14 @@ async function bootstrap(): Promise<void> {
     const snap = await snapshotService.fetchFullAnalysisSnapshot(tick);
 
     if (bot.isLiveMonitorEnabled()) {
+      const nowMs = Date.now();
+      const [liveCalendar, liveDxy] = await Promise.all([
+        calendarService.checkCalendar(nowMs).catch(() => undefined),
+        dxyProvider.getDxySnapshot().catch(() => undefined),
+      ]);
+      const liveFundamental = liveDxy
+        ? evaluateFundamental(liveDxy, macroStore.getState())
+        : undefined;
       const advisory = buildLiveAdvisory({
         tick: snap.tick,
         m15Candles: snap.m15,
@@ -189,6 +198,17 @@ async function bootstrap(): Promise<void> {
         minLot: snap.spec.minVolume,
         maxLot: snap.spec.maxVolume,
         lotStep: snap.spec.volumeStep,
+        quantContext: {
+          m5Candles: snap.m5,
+          d1Candles: snap.d1,
+          calendar: liveCalendar,
+          fundamental: liveFundamental,
+          tickMicrostructure: snapshotService.getTickMicrostructureSnapshot(
+            snap.tick.spreadPoints,
+            nowMs
+          ),
+          nowMs,
+        },
       });
       await bot.syncLiveMonitor(advisory);
     }

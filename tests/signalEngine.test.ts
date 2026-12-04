@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { formatLiveMonitorMessage } from '../src/bot/formatters.js';
 import {
   buildLiveAdvisory,
   buildMarketOverview,
   classifyTrend,
 } from '../src/engine/liveAdvisory.js';
+import { evaluateBlackoutWindow } from '../src/engine/economicCalendar.js';
+import { TickMicrostructureAnalyzer } from '../src/engine/tickMicrostructureAnalyzer.js';
 import { calculateEMA } from '../src/indicators/technical.js';
 import { Candle, MarketTick, TIMEFRAME_MS } from '../src/providers/IMarketDataProvider.js';
 
@@ -204,5 +207,114 @@ describe('LiveAdvisory & MarketOverview (Unified S/R & RiskEngine)', () => {
     });
     expect(advisory.action).toBe('WAIT');
     expect(advisory.plan).toBeNull();
+  });
+
+  it('syncs /live advisory with NEWS_BLACKOUT, OVEREXTENDED, and POST-NEWS MOMENTUM guards', () => {
+    const h4 = buildTrendingCandles(220, 3500, 0.5, TIMEFRAME_MS.H4);
+    const h1 = buildTrendingCandles(220, 3550, 0.35, TIMEFRAME_MS.H1);
+    const releaseMs = Date.parse('2026-12-04T13:30:00Z'); // 20:30 WIB
+    const m15Base = Date.parse('2026-12-04T06:00:00Z');
+    const m15: Candle[] = Array.from({ length: 32 }, (_, i) => ({
+      timeMs: m15Base + i * TIMEFRAME_MS.M15,
+      open: 3638,
+      high: 3641,
+      low: 3636,
+      close: 3639,
+      volume: 500,
+    }));
+
+    const events = [
+      {
+        id: 'nfp-1',
+        title: 'Non-Farm Employment Change',
+        country: 'USD',
+        impact: 'High' as const,
+        timeMs: releaseMs,
+        timeWib: '2026-12-04 20:30:00 WIB (15:30 MT5)',
+      },
+    ];
+
+    // 1. Phase 1 News Blackout (20:25 WIB)
+    const blackoutCal = evaluateBlackoutWindow(events, releaseMs - 5 * 60_000);
+    const blackoutAdv = buildLiveAdvisory({
+      tick: { ...baseTick, bid: 3639.5, ask: 3639.7, timestampMs: releaseMs - 5 * 60_000 },
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: h4,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      quantContext: { calendar: blackoutCal, nowMs: releaseMs - 5 * 60_000 },
+    });
+    expect(blackoutAdv.action).toBe('WAIT');
+    expect(blackoutAdv.quantMeta?.guardTag).toBe('NEWS_BLACKOUT');
+    expect(formatLiveMonitorMessage(blackoutAdv, 5)).toContain('NEWS BLACKOUT');
+
+    // 2. Overextended > 2.5x H1 ATR from VWAP (3696 vs VWAP ~3638.5, H1 ATR ~2.68)
+    const ovAdv = buildLiveAdvisory({
+      tick: { ...baseTick, bid: 3696.0, ask: 3696.2, timestampMs: releaseMs + 40 * 60_000 },
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: h4,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      quantContext: { nowMs: releaseMs + 40 * 60_000 },
+    });
+    expect(ovAdv.action).toBe('WAIT');
+    expect(ovAdv.quantMeta?.guardTag).toBe('OVEREXTENDED');
+    expect(formatLiveMonitorMessage(ovAdv, 5)).toContain('OVEREXTENDED');
+
+    // 3. Phase 2 Post-News Momentum at 20:36 WIB with closed M5 breakout & safe extension
+    const t2036 = releaseMs + 6 * 60_000;
+    const m5: Candle[] = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        timeMs: releaseMs - (16 - i) * TIMEFRAME_MS.M5,
+        open: 3638.5,
+        high: 3640.5,
+        low: 3636.5,
+        close: 3639.0,
+        volume: 450,
+      })),
+      {
+        timeMs: releaseMs,
+        open: 3639.2,
+        high: 3643.2,
+        low: 3638.8,
+        close: 3642.8,
+        volume: 1600,
+      },
+    ];
+    const micro = new TickMicrostructureAnalyzer();
+    for (let i = 0; i < 6; i++) {
+      micro.recordTick({
+        bid: 3642.5 + i * 0.05,
+        ask: 3642.7 + i * 0.05,
+        spreadPoints: 20,
+        timestampMs: t2036 - (6 - i) * 30_000,
+      });
+    }
+    const postCal = evaluateBlackoutWindow(events, t2036);
+    const postAdv = buildLiveAdvisory({
+      tick: { ...baseTick, bid: 3642.8, ask: 3643.0, spreadPoints: 20, timestampMs: t2036 },
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: h4,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      quantContext: {
+        m5Candles: m5,
+        calendar: postCal,
+        tickMicrostructure: micro.analyze({ maxSpreadPoints: 45, nowMs: t2036 }),
+        nowMs: t2036,
+      },
+    });
+    expect(postAdv.action).toBe('BUY');
+    expect(postAdv.quantMeta?.guardTag).toBe('POST_NEWS_MOMENTUM');
+    expect(formatLiveMonitorMessage(postAdv, 5)).toContain('POST-NEWS MOMENTUM BUY');
   });
 });

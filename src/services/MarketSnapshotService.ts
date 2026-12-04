@@ -17,18 +17,17 @@ import { getErrorMessage } from '../utils/errors.js';
 
 export interface LiveMonitorSnapshot {
   tick: MarketTick;
+  m5: Candle[];
   m15: Candle[];
   h1: Candle[];
   h4: Candle[];
+  d1: Candle[];
   account: AccountSnapshot;
   spec: SymbolSpecification;
   equityUsd: number;
 }
 
-export interface FullAnalysisSnapshot extends LiveMonitorSnapshot {
-  d1: Candle[];
-  m5: Candle[];
-}
+export interface FullAnalysisSnapshot extends LiveMonitorSnapshot {}
 
 /**
  * Centralizes market data fetching, broker contract spec resolution, and feed health tracking.
@@ -91,16 +90,18 @@ export class MarketSnapshotService {
   }
 
   public async fetchLiveMonitorSnapshot(): Promise<LiveMonitorSnapshot> {
-    const [tick, m15, h1, h4, account] = await Promise.all([
+    const [tick, m5, m15, h1, h4, d1, account] = await Promise.all([
       this.fetchTrackedTick(),
+      this.provider.getCandles('M5', 120).catch(() => []),
       this.provider.getCandles('M15', 220),
       this.provider.getCandles('H1', 220),
       this.provider.getCandles('H4', 220),
+      this.provider.getCandles('D1', 30).catch(() => []),
       this.provider.getAccountInfo(),
     ]);
     const spec = this.getBrokerSpec();
     const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
-    return { tick, m15, h1, h4, account, spec, equityUsd };
+    return { tick, m5, m15, h1, h4, d1, account, spec, equityUsd };
   }
 
   public async fetchFullAnalysisSnapshot(tickOverride?: MarketTick): Promise<FullAnalysisSnapshot> {

@@ -8,10 +8,25 @@ import {
   detectSupportResistance,
   getLatestDefined,
 } from '../indicators/technical.js';
+import {
+  computeIntradayVwapContext,
+  IntradayVwapContext,
+} from '../indicators/vwapCalculator.js';
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
+import { CalendarCheckResult } from './economicCalendar.js';
+import { FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
+import {
+  evaluateEarlyImpulseBreakout,
+  evaluateOverextensionGuard,
+  evaluatePostNewsContinuation,
+  OverextensionGuardResult,
+} from './impulseBreakout.js';
 import { TradePlanResult } from './RiskCalculator.js';
 import { validateTradeRisk } from './riskEngine.js';
+import { evaluateTradingSession, SessionEvaluation } from './sessionFilter.js';
+import { detectLiquiditySweep } from './technicalAnalyzer.js';
+import { TickMicrostructureSnapshot } from './tickMicrostructureAnalyzer.js';
 import { SignalSide } from './TradeSignal.js';
 
 export type TrendDirection = 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
@@ -37,6 +52,23 @@ export interface MarketOverview {
 
 export type LiveAction = 'BUY' | 'SELL' | 'WAIT';
 
+export interface LiveAdvisoryQuantContext {
+  m5Candles?: Candle[];
+  d1Candles?: Candle[];
+  calendar?: CalendarCheckResult;
+  fundamental?: FundamentalAnalysisResult;
+  tickMicrostructure?: TickMicrostructureSnapshot;
+  nowMs?: number;
+}
+
+export interface LiveAdvisoryQuantMeta {
+  session: SessionEvaluation;
+  vwapContext: IntradayVwapContext;
+  overextension: OverextensionGuardResult;
+  calendarStatus: 'AMAN' | 'NEWS_BLACKOUT' | 'POST_NEWS_MOMENTUM';
+  guardTag: 'EARLY_IMPULSE' | 'POST_NEWS_MOMENTUM' | 'OVEREXTENDED' | 'NEWS_BLACKOUT' | 'STANDARD';
+}
+
 export interface LiveAdvisory {
   overview: MarketOverview;
   action: LiveAction;
@@ -44,6 +76,7 @@ export interface LiveAdvisory {
   reasons: string[];
   spreadOk: boolean;
   plan: TradePlanResult | null;
+  quantMeta?: LiveAdvisoryQuantMeta;
 }
 
 export function classifyTrend(candles: Candle[]): TrendDirection {
@@ -196,7 +229,9 @@ export function buildLiveAdvisory(input: {
   minLot?: number;
   maxLot?: number;
   lotStep?: number;
+  quantContext?: LiveAdvisoryQuantContext;
 }): LiveAdvisory {
+  const nowMs = input.quantContext?.nowMs ?? input.tick.timestampMs;
   const overview = buildMarketOverview(
     input.tick,
     input.m15Candles,
@@ -216,6 +251,267 @@ export function buildLiveAdvisory(input: {
           bullishPinBar: false,
           bearishPinBar: false,
         };
+
+  const session = evaluateTradingSession(nowMs);
+  const vwapContext = computeIntradayVwapContext({
+    m15Candles: input.m15Candles,
+    d1Candles: input.quantContext?.d1Candles,
+    currentPrice: input.tick.bid,
+  });
+  const overextension = evaluateOverextensionGuard({
+    price: input.tick.bid,
+    h1Candles: input.h1Candles,
+    m15Candles: input.m15Candles,
+    vwapContext,
+    session,
+    nowMs,
+  });
+
+  const calendar = input.quantContext?.calendar;
+  const calendarStatus: 'AMAN' | 'NEWS_BLACKOUT' | 'POST_NEWS_MOMENTUM' =
+    calendar?.status ?? 'AMAN';
+
+  const makeMeta = (
+    guardTag: LiveAdvisoryQuantMeta['guardTag'],
+    ovOverride?: OverextensionGuardResult
+  ): LiveAdvisoryQuantMeta => ({
+    session,
+    vwapContext,
+    overextension: ovOverride ?? overextension,
+    calendarStatus,
+    guardTag,
+  });
+
+  // 1. Asymmetric News Guard — Phase 1 Hard Blackout (T-15m to T+5m)
+  if (calendar?.isBlackout) {
+    const evNames = calendar.activeBlackoutEvents.map((e) => e.title).join(', ') || 'USD News';
+    return {
+      overview,
+      action: 'WAIT',
+      headline: `NEWS BLACKOUT (${evNames}) — Tahan Entry (T-15m s/d T+5m)`,
+      reasons: [
+        `Fase 1 Hard Blackout aktif untuk berita High-Impact USD: ${evNames}`,
+        `Trend H4: ${overview.h4Trend} | Trend H1: ${overview.h1Trend} | Spread: ${input.tick.spreadPoints} pts`,
+      ],
+      spreadOk,
+      plan: null,
+      quantMeta: makeMeta('NEWS_BLACKOUT'),
+    };
+  }
+
+  // 2. Spread Guard (prioritize explicit spread alert when spread > MAX_SPREAD_POINTS)
+  if (!spreadOk) {
+    return {
+      overview,
+      action: 'WAIT',
+      headline: `WAIT — Spread terlalu lebar (${input.tick.spreadPoints} > ${input.maxSpreadPoints} pts)`,
+      reasons: [
+        `Spread ${input.tick.spreadPoints} pts melebihi batas ${input.maxSpreadPoints} pts`,
+        `Trend H4: ${overview.h4Trend} | Trend H1: ${overview.h1Trend}`,
+      ],
+      spreadOk,
+      plan: null,
+      quantMeta: makeMeta('STANDARD'),
+    };
+  }
+
+  // 3. Asymmetric News Guard — Phase 2 Post-News Window (T+5m to T+30m)
+  if (calendar?.isPostNewsWindow && input.quantContext?.tickMicrostructure) {
+    const postNews = evaluatePostNewsContinuation({
+      activePostNewsEvents: calendar.activePostNewsEvents,
+      tick: input.tick,
+      m5Candles: input.quantContext.m5Candles,
+      m15Candles: input.m15Candles,
+      h1Candles: input.h1Candles,
+      vwapContext,
+      tickMicrostructure: input.quantContext.tickMicrostructure,
+      maxSpreadPoints: input.maxSpreadPoints,
+      nowMs,
+    });
+
+    if (postNews.isOverextended && postNews.overextendedBanner) {
+      return {
+        overview,
+        action: 'WAIT',
+        headline: postNews.overextendedBanner,
+        reasons: [
+          `Fase 2 Post-News (${postNews.eventTitle ?? 'USD News'}) diblokir: harga sudah > 2.2x ATR H1`,
+          `RSI(14) M15: ${overview.m15Rsi14.toFixed(1)} | ATR(14) H1: $${postNews.h1Atr14.toFixed(2)}`,
+        ],
+        spreadOk,
+        plan: null,
+        quantMeta: makeMeta('OVEREXTENDED', {
+          ...overextension,
+          isOverextended: true,
+          blockedSide: postNews.side,
+          h1Atr14: postNews.h1Atr14 || overextension.h1Atr14,
+          maxDirectionalAtr: postNews.extensionAtr,
+          banner: postNews.overextendedBanner,
+        }),
+      };
+    }
+
+    if (postNews.triggered && postNews.side) {
+      const pnRisk = validateTradeRisk({
+        side: postNews.side,
+        bid: input.tick.bid,
+        ask: input.tick.ask,
+        spreadPoints: input.tick.spreadPoints,
+        maxSpreadPoints: input.maxSpreadPoints,
+        atr14: postNews.m5Atr14,
+        supportLevel: overview.nearestSupport,
+        resistanceLevel: overview.nearestResistance,
+        customSlPrice: postNews.suggestedSlPrice ?? undefined,
+        equityUsd: input.equityUsd,
+        riskPercent: STRATEGY_CONFIG.newsGuard.postNewsRiskPercent,
+        pointSize: input.pointSize,
+        contractSize: input.contractSize,
+        minLot: input.minLot,
+        maxLot: input.maxLot,
+        lotStep: input.lotStep,
+        minRequiredRrr: STRATEGY_CONFIG.risk.tier1MinRrr,
+      });
+
+      if (pnRisk.passed) {
+        return {
+          overview,
+          action: postNews.side,
+          headline: `⚡ POST-NEWS MOMENTUM ${postNews.side} (Risk ${STRATEGY_CONFIG.newsGuard.postNewsRiskPercent}%)`,
+          reasons: postNews.reasons,
+          spreadOk,
+          plan: {
+            entry: pnRisk.entry,
+            stopLoss: pnRisk.stopLoss,
+            takeProfit1: pnRisk.takeProfit1,
+            takeProfit2: pnRisk.takeProfit2,
+            slDistancePrice: pnRisk.slDistanceUsd,
+            slPoints: pnRisk.slPoints,
+            rrr: pnRisk.rrr,
+            rrrTp2: pnRisk.rrrTp2,
+            recommendedLot: pnRisk.recommendedLot,
+            riskUsd: pnRisk.riskUsd,
+          },
+          quantMeta: makeMeta('POST_NEWS_MOMENTUM'),
+        };
+      }
+    }
+
+    return {
+      overview,
+      action: 'WAIT',
+      headline: `⚡ POST-NEWS WINDOW — ${postNews.rejectReason ?? 'Menunggu konfirmasi M5 & spread normal'}`,
+      reasons: [
+        `Event: ${postNews.eventTitle ?? 'USD News'} (T+5m s/d T+30m)`,
+        `Trend H4: ${overview.h4Trend} | H1: ${overview.h1Trend} | Spread: ${input.tick.spreadPoints} pts`,
+      ],
+      spreadOk,
+      plan: null,
+      quantMeta: makeMeta('POST_NEWS_MOMENTUM'),
+    };
+  }
+
+  // 4. Overextension Exhaustion Guard (Anti-FOMO > 2.5x H1 ATR from VWAP / Session Open)
+  if (input.quantContext && overextension.isOverextended && overextension.banner) {
+    const biasMatchesBlocked =
+      (overextension.blockedSide === 'BUY' && overview.bias !== 'BEARISH BIAS') ||
+      (overextension.blockedSide === 'SELL' && overview.bias !== 'BULLISH BIAS');
+    if (biasMatchesBlocked) {
+      return {
+        overview,
+        action: 'WAIT',
+        headline: overextension.banner,
+        reasons: [
+          `Harga terlalu jauh dari VWAP/Open Sesi (${overextension.maxDirectionalAtr >= 0 ? '+' : ''}${overextension.maxDirectionalAtr.toFixed(1)} ATR H1)`,
+          `Trend H4: ${overview.h4Trend} | H1: ${overview.h1Trend} | RSI(14) M15: ${overview.m15Rsi14.toFixed(1)}`,
+        ],
+        spreadOk,
+        plan: null,
+        quantMeta: makeMeta('OVEREXTENDED'),
+      };
+    }
+  }
+
+  // 4. Early Impulse Breakout Detector (TIER 2B — M5/M15 London & NY Killzone)
+  if (input.quantContext?.tickMicrostructure && input.quantContext?.fundamental) {
+    const closedH1 = input.h1Candles.length > 5 ? input.h1Candles.slice(0, -1) : input.h1Candles;
+    const h4h1Sr = detectH4H1SupportResistance({
+      h4Candles: input.h4Candles.length > 5 ? input.h4Candles.slice(0, -1) : input.h4Candles,
+      h1Candles: closedH1,
+      referencePrice: input.tick.bid,
+      atr14: overview.m15Atr14,
+    });
+    const liqSweep = detectLiquiditySweep({
+      candles: closedM15.slice(-2),
+      atr14: overview.m15Atr14,
+      supportLevels: [...h4h1Sr.supports, vwapContext.pdl, vwapContext.asianLow].filter(
+        (v): v is number => v !== null
+      ),
+      resistanceLevels: [...h4h1Sr.resistances, vwapContext.pdh, vwapContext.asianHigh].filter(
+        (v): v is number => v !== null
+      ),
+    });
+
+    const earlyImpulse = evaluateEarlyImpulseBreakout({
+      tick: input.tick,
+      m5Candles: input.quantContext.m5Candles,
+      m15Candles: input.m15Candles,
+      h1Candles: input.h1Candles,
+      vwapContext,
+      sr: h4h1Sr,
+      liquiditySweep: liqSweep,
+      tickMicrostructure: input.quantContext.tickMicrostructure,
+      fundamental: input.quantContext.fundamental,
+      session,
+      overextension,
+      maxSpreadPoints: input.maxSpreadPoints,
+      nowMs,
+    });
+
+    if (earlyImpulse.triggered && earlyImpulse.side) {
+      const eiRisk = validateTradeRisk({
+        side: earlyImpulse.side,
+        bid: input.tick.bid,
+        ask: input.tick.ask,
+        spreadPoints: input.tick.spreadPoints,
+        maxSpreadPoints: input.maxSpreadPoints,
+        atr14: earlyImpulse.tfAtr14,
+        supportLevel: overview.nearestSupport,
+        resistanceLevel: overview.nearestResistance,
+        customSlPrice: earlyImpulse.suggestedSlPrice ?? undefined,
+        equityUsd: input.equityUsd,
+        riskPercent: STRATEGY_CONFIG.earlyImpulse.riskPercent,
+        pointSize: input.pointSize,
+        contractSize: input.contractSize,
+        minLot: input.minLot,
+        maxLot: input.maxLot,
+        lotStep: input.lotStep,
+        minRequiredRrr: STRATEGY_CONFIG.earlyImpulse.minRequiredRrr,
+      });
+
+      if (eiRisk.passed) {
+        return {
+          overview,
+          action: earlyImpulse.side,
+          headline: `🚀 EARLY IMPULSE ${earlyImpulse.side} (${earlyImpulse.timeframe}, Risk ${STRATEGY_CONFIG.earlyImpulse.riskPercent}%)`,
+          reasons: earlyImpulse.reasons,
+          spreadOk,
+          plan: {
+            entry: eiRisk.entry,
+            stopLoss: eiRisk.stopLoss,
+            takeProfit1: eiRisk.takeProfit1,
+            takeProfit2: eiRisk.takeProfit2,
+            slDistancePrice: eiRisk.slDistanceUsd,
+            slPoints: eiRisk.slPoints,
+            rrr: eiRisk.rrr,
+            rrrTp2: eiRisk.rrrTp2,
+            recommendedLot: eiRisk.recommendedLot,
+            riskUsd: eiRisk.riskUsd,
+          },
+          quantMeta: makeMeta('EARLY_IMPULSE'),
+        };
+      }
+    }
+  }
 
   const pullbackZone = Math.max(
     overview.m15Atr14 * STRATEGY_CONFIG.advisory.pullbackAtrMultiplier,
@@ -274,6 +570,7 @@ export function buildLiveAdvisory(input: {
         reasons,
         spreadOk,
         plan,
+        quantMeta: makeMeta('STANDARD'),
       };
     }
 
@@ -293,6 +590,7 @@ export function buildLiveAdvisory(input: {
         reasons,
         spreadOk,
         plan,
+        quantMeta: makeMeta('STANDARD'),
       };
     }
 
@@ -305,6 +603,7 @@ export function buildLiveAdvisory(input: {
         reasons,
         spreadOk,
         plan,
+        quantMeta: makeMeta('STANDARD'),
       };
     }
 
@@ -320,6 +619,7 @@ export function buildLiveAdvisory(input: {
       reasons,
       spreadOk,
       plan,
+      quantMeta: makeMeta('STANDARD'),
     };
   }
 
@@ -333,5 +633,6 @@ export function buildLiveAdvisory(input: {
     ],
     spreadOk,
     plan: null,
+    quantMeta: makeMeta('STANDARD'),
   };
 }

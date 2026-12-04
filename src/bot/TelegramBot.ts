@@ -914,6 +914,11 @@ export class TelegramTradingBot {
   private async triggerFreshLiveMessage(): Promise<void> {
     try {
       const snap = await this.snapshotService.fetchLiveMonitorSnapshot();
+      const nowMs = Date.now();
+      const [liveCalendar, liveDxy] = await Promise.all([
+        this.calendarService.checkCalendar(nowMs).catch(() => undefined),
+        this.dxyProvider.getDxySnapshot().catch(() => undefined),
+      ]);
       const advisory = buildLiveAdvisory({
         tick: snap.tick,
         m15Candles: snap.m15,
@@ -927,6 +932,19 @@ export class TelegramTradingBot {
         minLot: snap.spec.minVolume,
         maxLot: snap.spec.maxVolume,
         lotStep: snap.spec.volumeStep,
+        quantContext: {
+          m5Candles: snap.m5,
+          d1Candles: snap.d1,
+          calendar: liveCalendar,
+          fundamental: liveDxy
+            ? evaluateFundamental(liveDxy, this.macroStore.getState())
+            : undefined,
+          tickMicrostructure: this.snapshotService.getTickMicrostructureSnapshot(
+            snap.tick.spreadPoints,
+            nowMs
+          ),
+          nowMs,
+        },
       });
       await this.syncLiveMonitor(advisory, true);
     } catch (error) {

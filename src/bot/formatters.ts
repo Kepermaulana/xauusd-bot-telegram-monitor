@@ -182,13 +182,42 @@ export function formatLiveMonitorMessage(
       : 'N/A';
 
   const actionBadge =
-    action === 'BUY'
-      ? '🟢 <b>SARAN: BISA BUY</b>'
-      : action === 'SELL'
-        ? '🔴 <b>SARAN: BISA SELL</b>'
-        : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
+    advisory.quantMeta?.guardTag === 'NEWS_BLACKOUT'
+      ? '🔴 <b>SARAN: NEWS BLACKOUT (TAHAN ENTRY)</b>'
+      : advisory.quantMeta?.guardTag === 'OVEREXTENDED'
+        ? '🛑 <b>SARAN: OVEREXTENDED (DILARANG KEJAR HARGA)</b>'
+        : advisory.quantMeta?.guardTag === 'EARLY_IMPULSE' && action !== 'WAIT'
+          ? `🚀 <b>SARAN: EARLY IMPULSE ${action}</b>`
+          : advisory.quantMeta?.guardTag === 'POST_NEWS_MOMENTUM' && action !== 'WAIT'
+            ? `⚡ <b>SARAN: POST-NEWS MOMENTUM ${action}</b>`
+            : action === 'BUY'
+              ? '🟢 <b>SARAN: BISA BUY</b>'
+              : action === 'SELL'
+                ? '🔴 <b>SARAN: BISA SELL</b>'
+                : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
 
   const badge = formatFeedBadgeLine(feed, tickTimestampMs);
+  const quantLines: string[] = [];
+  if (advisory.quantMeta) {
+    const qm = advisory.quantMeta;
+    const vwapStr =
+      qm.vwapContext.vwap !== null ? qm.vwapContext.vwap.toFixed(2) : 'N/A';
+    const vwapAtrStr =
+      qm.overextension.vwapAtrDistance !== null
+        ? ` (${qm.overextension.vwapAtrDistance >= 0 ? '+' : ''}${qm.overextension.vwapAtrDistance.toFixed(1)} ATR H1)`
+        : '';
+    const newsTag =
+      qm.calendarStatus === 'NEWS_BLACKOUT'
+        ? '🔴 BLACKOUT'
+        : qm.calendarStatus === 'POST_NEWS_MOMENTUM'
+          ? '⚡ POST-NEWS'
+          : '🟢 AMAN';
+    const ovTag = qm.overextension.isOverextended ? '🛑 OVEREXTENDED' : '✅ Normal';
+    quantLines.push(
+      `🕒 Sesi: <b>${escapeHtml(qm.session.displayLabel)}</b> | News: <b>${newsTag}</b>`,
+      `📐 VWAP: <code>${vwapStr}</code>${escapeHtml(vwapAtrStr)} | Guard: <b>${ovTag}</b>`
+    );
+  }
 
   const lines = [
     `<b>📡 LIVE MONITOR REAL-TIME — XAU/USD (${escapeHtml(overview.symbol)})</b>`,
@@ -200,6 +229,7 @@ export function formatLiveMonitorMessage(
     `📈 Trend H4 / H1: <b>${overview.h4Trend}</b> / <b>${overview.h1Trend}</b>`,
     `📊 RSI(14): <b>${overview.m15Rsi14.toFixed(1)}</b>  |  ATR(14): <b>$${overview.m15Atr14.toFixed(2)}</b>`,
     `🧱 S / R M15: <code>${overview.nearestSupport ?? 'N/A'}</code> / <code>${overview.nearestResistance ?? 'N/A'}</code>`,
+    ...quantLines,
     '',
     actionBadge,
     `📌 ${escapeHtml(headline)}`,
