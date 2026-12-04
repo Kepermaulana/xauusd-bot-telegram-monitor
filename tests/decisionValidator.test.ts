@@ -377,4 +377,139 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('deduplicates WAIT_RETEST Telegram alerts across tick changes and respects cooldown', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'validator-retest-dedup-'));
+    const macroStore = new MacroContextStore(path.join(tmpDir, 'macro.json'));
+    const modeStore = new StrategyModeStore(path.join(tmpDir, 'mode.json'));
+    modeStore.setMode('balanced');
+
+    const nowMs = 1_760_200_000_000;
+    const calendar = new EconomicCalendarService({ injectedEvents: [] });
+    const validator = new DecisionValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: calendar,
+      strategyModeStore: modeStore,
+      cooldownMinutes: 30,
+    });
+
+    const d1 = makeSwingWave(50, 3550, 3.0, TIMEFRAME_MS.D1, 10);
+    const h4 = makeSwingWave(60, 3825, -1.25, TIMEFRAME_MS.H4, 6);
+    h4[50] = { timeMs: h4[50].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 500 };
+    h4[51] = { timeMs: h4[51].timeMs, open: 3744.5, high: 3745, low: 3742, close: 3743, volume: 500 };
+    h4[52] = { timeMs: h4[52].timeMs, open: 3743, high: 3744, low: 3740.0, close: 3742.0, volume: 600 };
+    h4[53] = { timeMs: h4[53].timeMs, open: 3742, high: 3748, low: 3742, close: 3747.5, volume: 550 };
+    h4[54] = { timeMs: h4[54].timeMs, open: 3747.5, high: 3752, low: 3747, close: 3751.5, volume: 550 };
+    h4[55] = { timeMs: h4[55].timeMs, open: 3751.5, high: 3754.5, low: 3751, close: 3754, volume: 600 };
+    h4[56] = { timeMs: h4[56].timeMs, open: 3754, high: 3756.0, low: 3753, close: 3754.2, volume: 800 };
+    h4[57] = { timeMs: h4[57].timeMs, open: 3754.2, high: 3754.5, low: 3750, close: 3751, volume: 700 };
+    h4[58] = { timeMs: h4[58].timeMs, open: 3751, high: 3751.5, low: 3748.5, close: 3749, volume: 700 };
+    h4[59] = { timeMs: h4[59].timeMs, open: 3749, high: 3749.5, low: 3748.5, close: 3749, volume: 200 };
+
+    const h1 = makeSwingWave(80, 3810, -0.75, TIMEFRAME_MS.H1, 3);
+    h1[70] = { timeMs: h1[70].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 400 };
+    h1[71] = { timeMs: h1[71].timeMs, open: 3744.5, high: 3745, low: 3743, close: 3743.5, volume: 400 };
+    h1[72] = { timeMs: h1[72].timeMs, open: 3743.5, high: 3744, low: 3742.0, close: 3743.0, volume: 500 };
+    h1[73] = { timeMs: h1[73].timeMs, open: 3743.0, high: 3746, low: 3743, close: 3745.5, volume: 450 };
+    h1[74] = { timeMs: h1[74].timeMs, open: 3745.5, high: 3750, low: 3745, close: 3749.5, volume: 450 };
+    h1[75] = { timeMs: h1[75].timeMs, open: 3749.5, high: 3753, low: 3749, close: 3752.5, volume: 500 };
+    h1[76] = { timeMs: h1[76].timeMs, open: 3752.5, high: 3756.0, low: 3752, close: 3754.0, volume: 700 };
+    h1[77] = { timeMs: h1[77].timeMs, open: 3754.0, high: 3754.5, low: 3750, close: 3751.0, volume: 600 };
+    h1[78] = { timeMs: h1[78].timeMs, open: 3751.0, high: 3751.5, low: 3748.5, close: 3749.0, volume: 600 };
+    h1[79] = { timeMs: h1[79].timeMs, open: 3749.0, high: 3749.5, low: 3748.5, close: 3749.0, volume: 200 };
+
+    const m15 = makeSwingWave(80, 3760, -0.08, TIMEFRAME_MS.M15, 0.9);
+    m15[74] = { timeMs: m15[74].timeMs, open: 3752.0, high: 3753.0, low: 3751.5, close: 3752.8, volume: 500 };
+    m15[75] = { timeMs: m15[75].timeMs, open: 3752.8, high: 3756.0, low: 3752.5, close: 3755.2, volume: 800 };
+    m15[76] = { timeMs: m15[76].timeMs, open: 3755.2, high: 3755.5, low: 3752.0, close: 3752.3, volume: 900 };
+    m15[77] = { timeMs: m15[77].timeMs, open: 3752.3, high: 3752.5, low: 3749.8, close: 3750.2, volume: 900 };
+    m15[78] = { timeMs: m15[78].timeMs, open: 3750.2, high: 3750.5, low: 3748.8, close: 3749.0, volume: 950 };
+    m15[79] = { timeMs: m15[79].timeMs, open: 3749.0, high: 3749.3, low: 3748.8, close: 3749.0, volume: 100 };
+
+    const firstCheck = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3748.5, ask: 3748.7, spreadPoints: 20, timestampMs: nowMs },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs,
+    });
+    expect(firstCheck.validation.decision).toBe('WAIT_RETEST');
+    expect(firstCheck.retestAlertMessage).not.toBeNull();
+
+    // 5 seconds later, live bid drops lower (changing Fib zoneLow/zoneHigh) -> must NOT re-alert
+    const secondCheck = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3747.9, ask: 3748.1, spreadPoints: 20, timestampMs: nowMs + 5_000 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: nowMs + 5_000,
+    });
+    expect(secondCheck.validation.decision).toBe('WAIT_RETEST');
+    expect(secondCheck.retestAlertMessage).toBeNull();
+
+    // 15 minutes later (new closed M15 candle) still within 30m cooldown -> must NOT re-alert
+    const m15NextCandle = [...m15.slice(1), {
+      timeMs: m15[79].timeMs + TIMEFRAME_MS.M15,
+      open: 3748.5,
+      high: 3748.8,
+      low: 3747.8,
+      close: 3748.0,
+      volume: 400,
+    }];
+    const withinCooldownCheck = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3748.0, ask: 3748.2, spreadPoints: 20, timestampMs: nowMs + 15 * 60_000 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15NextCandle,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: nowMs + 15 * 60_000,
+    });
+    expect(withinCooldownCheck.validation.decision).toBe('WAIT_RETEST');
+    expect(withinCooldownCheck.retestAlertMessage).toBeNull();
+
+    // After 30m cooldown on a newer closed M15 candle -> allowed again
+    const m15AfterCooldown = [...m15NextCandle.slice(1), {
+      timeMs: m15NextCandle[79].timeMs + TIMEFRAME_MS.M15,
+      open: 3748.0,
+      high: 3748.4,
+      low: 3747.2,
+      close: 3747.5,
+      volume: 420,
+    }];
+    const afterCooldownCheck = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: 3747.5, ask: 3747.7, spreadPoints: 20, timestampMs: nowMs + 31 * 60_000 },
+      d1Candles: d1,
+      h4Candles: h4,
+      h1Candles: h1,
+      m15Candles: m15AfterCooldown,
+      equityUsd: 1000,
+      riskPercent: 1.0,
+      pointSize: 0.01,
+      maxSpreadPoints: 45,
+      nowMs: nowMs + 31 * 60_000,
+    });
+    expect(afterCooldownCheck.validation.decision).toBe('WAIT_RETEST');
+    expect(afterCooldownCheck.retestAlertMessage).not.toBeNull();
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 });

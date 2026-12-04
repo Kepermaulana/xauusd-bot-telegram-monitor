@@ -318,7 +318,9 @@ export class DecisionValidator {
   private lastEvaluatedCandleTimeMs: number | null = null;
   private lastSignalEmittedAtMs: number | null = null;
   private lastNotifiedBlackoutId: string | null = null;
-  private lastNotifiedRetestKey: string | null = null;
+  private lastNotifiedRetestCandleTimeMs: number | null = null;
+  private lastNotifiedRetestSide: SignalSide | null = null;
+  private lastNotifiedRetestAtMs: number | null = null;
 
   constructor(params: {
     dxyProvider: DxyProvider;
@@ -739,9 +741,18 @@ export class DecisionValidator {
       latestClosed
     ) {
       const rp = validation.retestPlan;
-      const retestKey = `${latestClosed.timeMs}:${rp.side}:${rp.zoneLow}-${rp.zoneHigh}`;
-      if (this.lastNotifiedRetestKey !== retestKey) {
-        this.lastNotifiedRetestKey = retestKey;
+      const sameCandleAndSide =
+        this.lastNotifiedRetestCandleTimeMs === latestClosed.timeMs &&
+        this.lastNotifiedRetestSide === rp.side;
+      const withinRetestCooldown =
+        this.lastNotifiedRetestSide === rp.side &&
+        this.lastNotifiedRetestAtMs !== null &&
+        nowMs - this.lastNotifiedRetestAtMs < this.cooldownMs;
+
+      if (!sameCandleAndSide && !withinRetestCooldown) {
+        this.lastNotifiedRetestCandleTimeMs = latestClosed.timeMs;
+        this.lastNotifiedRetestSide = rp.side;
+        this.lastNotifiedRetestAtMs = nowMs;
         retestAlertMessage = [
           `⏳ <b>WAIT RETEST (${rp.side} ON PULLBACK) — ${input.symbol}</b>`,
           `<code>[MODE: ${validation.strategyMode.toUpperCase()} • SCORE ${validation.confluenceScore.total}/100]</code>`,
@@ -805,7 +816,9 @@ export class DecisionValidator {
     this.lastEvaluatedCandleTimeMs = null;
     this.lastSignalEmittedAtMs = null;
     this.lastNotifiedBlackoutId = null;
-    this.lastNotifiedRetestKey = null;
+    this.lastNotifiedRetestCandleTimeMs = null;
+    this.lastNotifiedRetestSide = null;
+    this.lastNotifiedRetestAtMs = null;
   }
 }
 
