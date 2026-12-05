@@ -8,7 +8,15 @@ import {
   evaluateVwapLocation,
   VwapLocationEvaluation,
 } from '../indicators/vwapCalculator.js';
-import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  Candle,
+  getClosedCandlesForTimeframe,
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+  TIMEFRAME_MS,
+} from '../providers/IMarketDataProvider.js';
+import { deriveDigitsFromPoint } from '../providers/symbolResolver.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
@@ -139,6 +147,7 @@ export interface DecisionInput {
   equityUsd: number;
   riskPercent: number;
   pointSize: number;
+  digits?: number;
   maxSpreadPoints: number;
   contractSize?: number;
   minLot?: number;
@@ -293,36 +302,38 @@ function buildRetestPlan(params: {
   anchorLevel: number;
   equityUsd: number;
   riskPercent: number;
+  digits?: number;
   contractSize?: number;
   minLot?: number;
   maxLot?: number;
   lotStep?: number;
 }): RetestPlan {
+  const digits = params.digits ?? 2;
   const atrBuffer = roundPrice(
     Math.max(
       STRATEGY_CONFIG.risk.slMinBufferUsd,
       params.technical.atr14 * STRATEGY_CONFIG.risk.slAtrBufferMultiplier
     ),
-    2
+    digits
   );
 
   if (params.side === 'SELL') {
     const swingHigh = roundPrice(
       Math.max(params.anchorLevel, params.technical.impulse.swingHigh),
-      2
+      digits
     );
     const swingLow = roundPrice(
       Math.min(params.tick.bid, params.technical.impulse.swingLow),
-      2
+      digits
     );
     const range = Math.max(params.technical.atr14, swingHigh - swingLow);
-    const zoneLow = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibLow, 2);
-    const zoneHigh = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibHigh, 2);
-    const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, 2);
-    const stopLoss = roundPrice(swingHigh + atrBuffer, 2);
-    const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, stopLoss - idealEntry), 2);
-    const takeProfit1 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tier1MinRrr, 2);
-    const takeProfit2 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
+    const zoneLow = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibLow, digits);
+    const zoneHigh = roundPrice(swingLow + range * STRATEGY_CONFIG.retest.fibHigh, digits);
+    const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, digits);
+    const stopLoss = roundPrice(swingHigh + atrBuffer, digits);
+    const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, stopLoss - idealEntry), digits);
+    const takeProfit1 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tier1MinRrr, digits);
+    const takeProfit2 = roundPrice(idealEntry - slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, digits);
     const lotCalc = calculateLotSize({
       equityUsd: params.equityUsd,
       riskPercent: params.riskPercent,
@@ -351,20 +362,20 @@ function buildRetestPlan(params: {
 
   const swingLow = roundPrice(
     Math.min(params.anchorLevel, params.technical.impulse.swingLow),
-    2
+    digits
   );
   const swingHigh = roundPrice(
     Math.max(params.tick.ask, params.technical.impulse.swingHigh),
-    2
+    digits
   );
   const range = Math.max(params.technical.atr14, swingHigh - swingLow);
-  const zoneHigh = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibLow, 2);
-  const zoneLow = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibHigh, 2);
-  const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, 2);
-  const stopLoss = roundPrice(swingLow - atrBuffer, 2);
-  const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, idealEntry - stopLoss), 2);
-  const takeProfit1 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tier1MinRrr, 2);
-  const takeProfit2 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
+  const zoneHigh = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibLow, digits);
+  const zoneLow = roundPrice(swingHigh - range * STRATEGY_CONFIG.retest.fibHigh, digits);
+  const idealEntry = roundPrice((zoneLow + zoneHigh) / 2, digits);
+  const stopLoss = roundPrice(swingLow - atrBuffer, digits);
+  const slDist = roundPrice(Math.max(STRATEGY_CONFIG.risk.slMinBufferUsd, idealEntry - stopLoss), digits);
+  const takeProfit1 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tier1MinRrr, digits);
+  const takeProfit2 = roundPrice(idealEntry + slDist * STRATEGY_CONFIG.risk.tp2RrrMultiplier, digits);
   const lotCalc = calculateLotSize({
     equityUsd: params.equityUsd,
     riskPercent: params.riskPercent,
@@ -505,6 +516,11 @@ export class DecisionValidator {
    */
   public async validate(input: DecisionInput): Promise<DecisionValidationResult> {
     const nowMs = input.nowMs ?? Date.now();
+    const digits = input.digits ?? deriveDigitsFromPoint(input.pointSize);
+    const standardSpreadPoints = normalizeSpreadToStandardPoints(
+      input.tick.spreadPoints,
+      input.pointSize
+    );
     const timestampWib = formatDualWibMt5Timestamp(nowMs);
     const strategyMode: StrategyMode = input.strategyMode ?? this.getActiveStrategyMode();
 
@@ -519,6 +535,7 @@ export class DecisionValidator {
       this.tickAnalyzer.analyze({
         maxSpreadPoints: input.maxSpreadPoints,
         fallbackSpreadPoints: input.tick.spreadPoints,
+        pointSize: input.pointSize,
         nowMs,
       });
 
@@ -530,6 +547,8 @@ export class DecisionValidator {
       h1Candles: input.h1Candles,
       m15Candles: input.m15Candles,
       currentPrice: input.tick.bid,
+      nowMs,
+      digits,
     });
 
     // Rule 2: Overextension Exhaustion Guard (H1 ATR distance from VWAP & active Session Open)
@@ -572,6 +591,8 @@ export class DecisionValidator {
       vwapEvaluation: preNewsVwapEval,
       microCheck: preNewsMicroCheck,
       maxSpreadPoints: input.maxSpreadPoints,
+      pointSize: input.pointSize,
+      digits,
       nowMs,
     });
 
@@ -585,6 +606,8 @@ export class DecisionValidator {
       vwapContext: technical.vwapContext,
       tickMicrostructure,
       maxSpreadPoints: input.maxSpreadPoints,
+      pointSize: input.pointSize,
+      digits,
       nowMs,
     });
 
@@ -617,15 +640,15 @@ export class DecisionValidator {
               1
             )
           : input.maxSpreadPoints;
-      if (input.tick.spreadPoints > input.maxSpreadPoints) {
-        return `Spread pasca-rilis ${ev.title} masih lebar (${input.tick.spreadPoints} > ${input.maxSpreadPoints} pts)`;
+      if (standardSpreadPoints > input.maxSpreadPoints) {
+        return `Spread pasca-rilis ${ev.title} masih lebar (${standardSpreadPoints} > ${input.maxSpreadPoints} pts)`;
       }
       if (
         tickMicrostructure.sampleCount >= 3 &&
         tickMicrostructure.medianSpreadPoints > 0 &&
-        input.tick.spreadPoints > dynamicLimit
+        standardSpreadPoints > dynamicLimit
       ) {
-        return `Spread pasca-rilis ${ev.title} ${input.tick.spreadPoints} pts > 1.5x median (${tickMicrostructure.medianSpreadPoints} pts)`;
+        return `Spread pasca-rilis ${ev.title} ${standardSpreadPoints} pts > 1.5x median (${tickMicrostructure.medianSpreadPoints} pts)`;
       }
       if (tickMicrostructure.isSpreadAnomaly) {
         return tickMicrostructure.spreadAnomalyReason ?? `Spread anomaly pasca-rilis ${ev.title}`;
@@ -723,6 +746,8 @@ export class DecisionValidator {
       session,
       overextension,
       maxSpreadPoints: input.maxSpreadPoints,
+      pointSize: input.pointSize,
+      digits,
       nowMs,
     });
 
@@ -740,6 +765,7 @@ export class DecisionValidator {
         equityUsd: input.equityUsd,
         riskPercent: input.riskPercent,
         pointSize: input.pointSize,
+        digits,
         contractSize: input.contractSize,
         minLot: input.minLot,
         maxLot: input.maxLot,
@@ -798,6 +824,7 @@ export class DecisionValidator {
           equityUsd: input.equityUsd,
           riskPercent: pnRiskPct,
           pointSize: input.pointSize,
+          digits,
           contractSize: input.contractSize,
           minLot: input.minLot,
           maxLot: input.maxLot,
@@ -841,6 +868,7 @@ export class DecisionValidator {
           equityUsd: input.equityUsd,
           riskPercent: preNewsRiskPct,
           pointSize: input.pointSize,
+          digits,
           contractSize: input.contractSize,
           minLot: input.minLot,
           maxLot: input.maxLot,
@@ -872,6 +900,7 @@ export class DecisionValidator {
           equityUsd: input.equityUsd,
           riskPercent: preNewsRiskPct,
           pointSize: input.pointSize,
+          digits,
           contractSize: input.contractSize,
           minLot: input.minLot,
           maxLot: input.maxLot,
@@ -901,6 +930,7 @@ export class DecisionValidator {
         equityUsd: input.equityUsd,
         riskPercent: earlyRiskPct,
         pointSize: input.pointSize,
+        digits,
         contractSize: input.contractSize,
         minLot: input.minLot,
         maxLot: input.maxLot,
@@ -927,10 +957,19 @@ export class DecisionValidator {
         2
       );
 
+      const alignedSweepLevel =
+        technical.liquiditySweep.confirmed &&
+        technical.liquiditySweep.side === tier2Side &&
+        technical.liquiditySweep.sweptLevel !== null
+          ? technical.liquiditySweep.sweptLevel
+          : null;
+
       const anchorLevel =
-        tier2Side === 'SELL'
-          ? (technical.sr.nearestResistance ?? technical.impulse.swingHigh)
-          : (technical.sr.nearestSupport ?? technical.impulse.swingLow);
+        alignedSweepLevel !== null
+          ? alignedSweepLevel
+          : tier2Side === 'SELL'
+            ? (technical.sr.nearestResistance ?? technical.impulse.swingHigh)
+            : (technical.sr.nearestSupport ?? technical.impulse.swingLow);
       const opposingSr =
         tier2Side === 'SELL'
           ? technical.sr.nearestSupport !== null && technical.sr.nearestSupport < input.tick.bid
@@ -982,6 +1021,19 @@ export class DecisionValidator {
       isOverextended =
         distanceFromAnchor > retestProximityLimit || vwapOverextended || h1Overextended;
 
+      const slSupportLevel =
+        tier2Side === 'BUY'
+          ? anchorLevel < input.tick.ask
+            ? anchorLevel
+            : (technical.sr.nearestSupport ?? anchorLevel)
+          : technical.sr.nearestSupport;
+      const slResistanceLevel =
+        tier2Side === 'SELL'
+          ? anchorLevel > input.tick.bid
+            ? anchorLevel
+            : (technical.sr.nearestResistance ?? anchorLevel)
+          : technical.sr.nearestResistance;
+
       risk = validateTradeRisk({
         side: tier2Side,
         bid: input.tick.bid,
@@ -989,13 +1041,13 @@ export class DecisionValidator {
         spreadPoints: input.tick.spreadPoints,
         maxSpreadPoints: input.maxSpreadPoints,
         atr14: technical.atr14,
-        supportLevel: tier2Side === 'BUY' ? anchorLevel : technical.sr.nearestSupport,
-        resistanceLevel:
-          tier2Side === 'SELL' ? anchorLevel : technical.sr.nearestResistance,
+        supportLevel: slSupportLevel,
+        resistanceLevel: slResistanceLevel,
         opposingSrPrice: opposingSr,
         equityUsd: input.equityUsd,
         riskPercent: effectiveRiskPercent,
         pointSize: input.pointSize,
+        digits,
         contractSize: input.contractSize,
         minLot: input.minLot,
         maxLot: input.maxLot,
@@ -1030,6 +1082,7 @@ export class DecisionValidator {
             anchorLevel,
             equityUsd: input.equityUsd,
             riskPercent: effectiveRiskPercent,
+            digits,
             contractSize: input.contractSize,
             minLot: input.minLot,
             maxLot: input.maxLot,
@@ -1055,6 +1108,7 @@ export class DecisionValidator {
         equityUsd: input.equityUsd,
         riskPercent: input.riskPercent,
         pointSize: input.pointSize,
+        digits,
         contractSize: input.contractSize,
         minLot: input.minLot,
         maxLot: input.maxLot,
@@ -1129,6 +1183,11 @@ export class DecisionValidator {
       detail: gate2Detail,
     };
 
+    const requiredScore = getRequiredScoreForSession(session, strategyMode);
+    const scoreGateBlocked =
+      (tier === 'TIER_1_SWING' || tier === 'TIER_2_INTRADAY') &&
+      confluenceScore.total < requiredScore;
+
     // Gate 3 Diagnostic Status
     const overextensionGateBlocked =
       overextension.isOverextended &&
@@ -1138,6 +1197,7 @@ export class DecisionValidator {
       !overextensionGateBlocked &&
       !(vwapEvaluation?.blockedByOpposingDayLevel ?? false) &&
       !(microCheck?.opposed ?? false) &&
+      !scoreGateBlocked &&
       (tier === 'TIER_1_SWING'
         ? technical.passed
         : tier === 'TIER_2_INTRADAY' ||
@@ -1146,13 +1206,15 @@ export class DecisionValidator {
           tier === 'PRE_NEWS_POSITIONING');
 
     let gate3RejectDetail =
-      retestPlan
-        ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
-        : calendar.isPreNewsPositioning && !preNews.triggered && preNews.rejectReason
-          ? preNews.rejectReason
-          : calendar.isPostNewsWindow && !postNews.triggered && postNews.rejectReason
-            ? postNews.rejectReason
-            : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
+      scoreGateBlocked
+        ? `Confluence Score ${confluenceScore.total}/100 belum mencapai batas minimum mode ${strategyMode.toUpperCase()} (${requiredScore})`
+        : retestPlan
+          ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
+          : calendar.isPreNewsPositioning && !preNews.triggered && preNews.rejectReason
+            ? preNews.rejectReason
+            : calendar.isPostNewsWindow && !postNews.triggered && postNews.rejectReason
+              ? postNews.rejectReason
+              : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
     if (overextensionGateBlocked && overextension.banner) {
       gate3RejectDetail = overextension.banner;
     } else if (technical.volatilityRegime.isDeadMarket) {
@@ -1195,7 +1257,7 @@ export class DecisionValidator {
         ? {
             passed: true,
             title: '4. Risk & Spread',
-            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts (Median ${tickMicrostructure.medianSpreadPoints} pts) | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_2_INTRADAY' ? '1.5' : '2.0'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%)`,
+            detail: `Spread ${risk.spreadPoints}/${input.maxSpreadPoints} pts (Median ${tickMicrostructure.medianSpreadPoints} pts) | RRR 1:${risk.rrr.toFixed(2)} (Min 1:${tier === 'TIER_2_INTRADAY' ? '1.5' : '2.0'}) | Lot ${risk.recommendedLot.toFixed(2)} (${effectiveRiskPercent}%${risk.minLotClamped && risk.actualRiskPercent !== undefined ? ` -> aktual ${risk.actualRiskPercent}% karena min lot` : ''})`,
           }
         : {
             passed: false,
@@ -1220,7 +1282,7 @@ export class DecisionValidator {
             ? tickMicrostructure.spreadAnomalyReason
             : overextensionGateBlocked && overextension.banner
               ? overextension.banner
-              : `Spread ${input.tick.spreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
+              : `Spread ${standardSpreadPoints}/${input.maxSpreadPoints} pts | Menunggu arah struktur (Min RRR 1:${minRrrRequired.toFixed(1)})`,
         };
 
     // Final Verdict & Session-Adjusted Score Mapping
@@ -1228,7 +1290,6 @@ export class DecisionValidator {
     let decisionLabel: DecisionLabel = 'WAIT & SEE';
     let signal: TradeSignal | null = null;
 
-    const requiredScore = getRequiredScoreForSession(session, strategyMode);
     const hardGuardrailsOk =
       !calendar.isBlackout &&
       !calendar.isPreNewsCutoff &&
@@ -1254,8 +1315,11 @@ export class DecisionValidator {
       decision = evaluatedSide;
       decisionLabel =
         evaluatedSide === 'BUY' ? 'PRE-NEWS POSITIONING BUY' : 'PRE-NEWS POSITIONING SELL';
-      const closedM15 =
-        input.m15Candles.length > 5 ? input.m15Candles.slice(0, -1) : input.m15Candles;
+      const closedM15 = getClosedCandlesForTimeframe(
+        input.m15Candles,
+        TIMEFRAME_MS.M15,
+        nowMs
+      );
       const lastClosedTime = closedM15[closedM15.length - 1]?.timeMs ?? nowMs;
       signal = {
         symbol: input.symbol,
@@ -1267,11 +1331,14 @@ export class DecisionValidator {
         takeProfit2: risk.takeProfit2,
         rrr: risk.rrr,
         recommendedLot: risk.recommendedLot,
-        spread: input.tick.spreadPoints,
+        spread: risk.spreadPoints,
         reasons: [
           `⏳ SETUP: PRE-NEWS EARLY POSITIONING (RISK ${effectiveRiskPercent}%)`,
           ...preNews.reasons,
           ...fundamental.reasons,
+          ...(risk.minLotClamped && risk.actualRiskPercent !== undefined
+            ? [`⚠️ Lot terkunci min broker (aktual risk ${risk.actualRiskPercent}% > target ${effectiveRiskPercent}%)`]
+            : []),
           `Confluence Score: ${confluenceScore.total}/100`,
           `Kalender: ${calendar.status}`,
         ],
@@ -1300,11 +1367,14 @@ export class DecisionValidator {
         takeProfit2: risk.takeProfit2,
         rrr: risk.rrr,
         recommendedLot: risk.recommendedLot,
-        spread: input.tick.spreadPoints,
+        spread: risk.spreadPoints,
         reasons: [
           `⚡ POST-NEWS MOMENTUM (M5, RISK ${effectiveRiskPercent}%)`,
           ...postNews.reasons,
           ...fundamental.reasons,
+          ...(risk.minLotClamped && risk.actualRiskPercent !== undefined
+            ? [`⚠️ Lot terkunci min broker (aktual risk ${risk.actualRiskPercent}% > target ${effectiveRiskPercent}%)`]
+            : []),
           `Kalender: ${calendar.status}`,
         ],
         timestampWib,
@@ -1331,11 +1401,14 @@ export class DecisionValidator {
         takeProfit2: risk.takeProfit2,
         rrr: risk.rrr,
         recommendedLot: risk.recommendedLot,
-        spread: input.tick.spreadPoints,
+        spread: risk.spreadPoints,
         reasons: [
           `🚀 TIER 2B: MOMENTUM EXPANSION (${earlyImpulse.timeframe}, RISK ${effectiveRiskPercent}%)`,
           ...earlyImpulse.reasons,
           ...fundamental.reasons,
+          ...(risk.minLotClamped && risk.actualRiskPercent !== undefined
+            ? [`⚠️ Lot terkunci min broker (aktual risk ${risk.actualRiskPercent}% > target ${effectiveRiskPercent}%)`]
+            : []),
           `Kalender: ${calendar.status}`,
         ],
         timestampWib,
@@ -1345,27 +1418,26 @@ export class DecisionValidator {
       hardGuardrailsOk &&
       evaluatedSide &&
       risk &&
-      confluenceScore.total >= requiredScore
+      confluenceScore.total >= requiredScore &&
+      (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && strategyMode === 'balanced'))
     ) {
-      if (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && strategyMode === 'balanced')) {
         const isStrong = confluenceScore.total >= STRATEGY_CONFIG.confluence.strongScore;
-        if (tier === 'TIER_1_SWING' && confluenceScore.total < getRequiredScoreForSession(session, 'strict')) {
-          decision = 'WAIT_AND_SEE';
-          decisionLabel = 'WAIT & SEE';
-        } else {
-          decision = evaluatedSide;
-          decisionLabel =
-            evaluatedSide === 'BUY'
-              ? isStrong
-                ? 'STRONG BUY'
-                : 'MODERATE BUY'
-              : isStrong
-                ? 'STRONG SELL'
-                : 'MODERATE SELL';
+        decision = evaluatedSide;
+        decisionLabel =
+          evaluatedSide === 'BUY'
+            ? isStrong
+              ? 'STRONG BUY'
+              : 'MODERATE BUY'
+            : isStrong
+              ? 'STRONG SELL'
+              : 'MODERATE SELL';
 
-          const closedM15 =
-            input.m15Candles.length > 5 ? input.m15Candles.slice(0, -1) : input.m15Candles;
-          const lastClosedTime = closedM15[closedM15.length - 1]?.timeMs ?? nowMs;
+        const closedM15 = getClosedCandlesForTimeframe(
+          input.m15Candles,
+          TIMEFRAME_MS.M15,
+          nowMs
+        );
+        const lastClosedTime = closedM15[closedM15.length - 1]?.timeMs ?? nowMs;
 
           const tierReasons: string[] = [];
           if (tier === 'TIER_2_INTRADAY') {
@@ -1389,18 +1461,19 @@ export class DecisionValidator {
             takeProfit2: risk.takeProfit2,
             rrr: risk.rrr,
             recommendedLot: risk.recommendedLot,
-            spread: input.tick.spreadPoints,
+            spread: risk.spreadPoints,
             reasons: [
               ...tierReasons,
               ...fundamental.reasons,
+              ...(risk.minLotClamped && risk.actualRiskPercent !== undefined
+                ? [`⚠️ Lot terkunci min broker (aktual risk ${risk.actualRiskPercent}% > target ${effectiveRiskPercent}%)`]
+                : []),
               `Confluence Score: ${confluenceScore.total}/100`,
               `Kalender: ${calendar.status}`,
             ],
             timestampWib,
             candleTimeMs: lastClosedTime,
           };
-        }
-      }
     } else if (
       isStandardWindow &&
       !session.isBlackout &&
@@ -1449,8 +1522,11 @@ export class DecisionValidator {
    */
   public async evaluateForAutoSignal(input: DecisionInput): Promise<AutoSignalCheckResult> {
     const nowMs = input.nowMs ?? Date.now();
-    const closedM15 =
-      input.m15Candles.length > 5 ? input.m15Candles.slice(0, -1) : input.m15Candles;
+    const closedM15 = getClosedCandlesForTimeframe(
+      input.m15Candles,
+      TIMEFRAME_MS.M15,
+      nowMs
+    );
     const latestClosed = closedM15[closedM15.length - 1];
 
     const validation = await this.validate(input);

@@ -12,7 +12,12 @@ import {
   computeIntradayVwapContext,
   IntradayVwapContext,
 } from '../indicators/vwapCalculator.js';
-import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  Candle,
+  getClosedCandlesForTimeframe,
+  roundPrice,
+  TIMEFRAME_MS,
+} from '../providers/IMarketDataProvider.js';
 import { SignalSide } from './TradeSignal.js';
 
 export type StructureTrend = 'UPTREND' | 'DOWNTREND' | 'SIDEWAYS';
@@ -497,12 +502,17 @@ export function analyzeTechnicalStage(params: {
   h1Candles: Candle[];
   m15Candles: Candle[];
   currentPrice: number;
+  nowMs?: number;
+  digits?: number;
 }): TechnicalAnalysisResult {
-  const closedD1 = params.d1Candles.length > 5 ? params.d1Candles.slice(0, -1) : params.d1Candles;
-  const closedH4 = params.h4Candles.length > 5 ? params.h4Candles.slice(0, -1) : params.h4Candles;
-  const closedH1 = params.h1Candles.length > 5 ? params.h1Candles.slice(0, -1) : params.h1Candles;
-  const closedM15 =
-    params.m15Candles.length > 5 ? params.m15Candles.slice(0, -1) : params.m15Candles;
+  const closedD1 = getClosedCandlesForTimeframe(params.d1Candles, TIMEFRAME_MS.D1, params.nowMs);
+  const closedH4 = getClosedCandlesForTimeframe(params.h4Candles, TIMEFRAME_MS.H4, params.nowMs);
+  const closedH1 = getClosedCandlesForTimeframe(params.h1Candles, TIMEFRAME_MS.H1, params.nowMs);
+  const closedM15 = getClosedCandlesForTimeframe(
+    params.m15Candles,
+    TIMEFRAME_MS.M15,
+    params.nowMs
+  );
 
   const d1Structure = classifyMarketStructure(closedD1);
   const h4Structure = classifyMarketStructure(closedH4);
@@ -540,18 +550,20 @@ export function analyzeTechnicalStage(params: {
     m15Candles: params.m15Candles,
     d1Candles: params.d1Candles,
     currentPrice: params.currentPrice,
+    nowMs: params.nowMs,
+    digits: params.digits,
   });
 
   const sweepSupports = Array.from(
     new Set(
-      [...sr.supports, vwapContext.pdl, vwapContext.asianLow].filter(
+      [...sr.supports, vwapContext.pdl, vwapContext.asianLow, vwapContext.vwap].filter(
         (v): v is number => v !== null
       )
     )
   );
   const sweepResistances = Array.from(
     new Set(
-      [...sr.resistances, vwapContext.pdh, vwapContext.asianHigh].filter(
+      [...sr.resistances, vwapContext.pdh, vwapContext.asianHigh, vwapContext.vwap].filter(
         (v): v is number => v !== null
       )
     )
@@ -676,20 +688,50 @@ export function analyzeTechnicalStage(params: {
   const sharpBullish = impulse.side === 'BUY' && impulse.isSharpRejection;
   const sweepBullish = liquiditySweep.confirmed && liquiditySweep.side === 'BUY' && Boolean(bullishPattern);
 
-  if (!volatilityRegime.isDeadMarket && (h4H1Bearish || h1BosBearish || sharpBearish || sweepBearish)) {
+  const sellEligible =
+    !volatilityRegime.isDeadMarket &&
+    (h4H1Bearish || h1BosBearish || (!h4H1Bullish && (sharpBearish || sweepBearish)));
+  const buyEligible =
+    !volatilityRegime.isDeadMarket &&
+    (h4H1Bullish || h1BosBullish || (!h4H1Bearish && (sharpBullish || sweepBullish)));
+
+  const assignSell = () => {
     tier2Direction = 'SELL';
     if (h4H1Bearish) tier2Reasons.push('H4 & H1 searah DOWNTREND');
     if (h1BosBearish) tier2Reasons.push(m15Bos.detail);
     if (sharpBearish) tier2Reasons.push(impulse.detail);
     if (sweepBearish) tier2Reasons.push(liquiditySweep.detail);
     if (bearishPattern) tier2Reasons.push(`Pola ${bearishPattern}`);
-  } else if (!volatilityRegime.isDeadMarket && (h4H1Bullish || h1BosBullish || sharpBullish || sweepBullish)) {
+  };
+  const assignBuy = () => {
     tier2Direction = 'BUY';
     if (h4H1Bullish) tier2Reasons.push('H4 & H1 searah UPTREND');
     if (h1BosBullish) tier2Reasons.push(m15Bos.detail);
     if (sharpBullish) tier2Reasons.push(impulse.detail);
     if (sweepBullish) tier2Reasons.push(liquiditySweep.detail);
     if (bullishPattern) tier2Reasons.push(`Pola ${bullishPattern}`);
+  };
+
+  if (sellEligible && !buyEligible) {
+    assignSell();
+  } else if (buyEligible && !sellEligible) {
+    assignBuy();
+  } else if (sellEligible && buyEligible) {
+    const sellScore =
+      (h4H1Bearish ? 4 : 0) +
+      (h1BosBearish ? 2 : 0) +
+      (sweepBearish ? 2 : 0) +
+      (sharpBearish ? 1 : 0);
+    const buyScore =
+      (h4H1Bullish ? 4 : 0) +
+      (h1BosBullish ? 2 : 0) +
+      (sweepBullish ? 2 : 0) +
+      (sharpBullish ? 1 : 0);
+    if (sellScore > buyScore) {
+      assignSell();
+    } else if (buyScore > sellScore) {
+      assignBuy();
+    }
   }
 
   const passed = candidateSide !== null;

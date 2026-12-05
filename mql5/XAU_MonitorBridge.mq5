@@ -72,6 +72,17 @@ string GetAccountTypeLabel()
    return "DEMO";
 }
 
+long GetServerUtcOffsetSec()
+{
+   long rawDiff = (long)TimeCurrent() - (long)TimeGMT();
+   long tradeServerDiff = (long)TimeTradeServer() - (long)TimeGMT();
+   if(TimeCurrent() <= 0 || MathAbs(rawDiff - tradeServerDiff) > 300)
+   {
+      rawDiff = tradeServerDiff;
+   }
+   return (long)MathRound((double)rawDiff / 900.0) * 900;
+}
+
 //+------------------------------------------------------------------+
 //| Push live Bid/Ask, Spread, ContractSize & read-only account info |
 //+------------------------------------------------------------------+
@@ -101,15 +112,19 @@ void PushTickAndAccount()
    string serverName   = AccountInfoString(ACCOUNT_SERVER);
    string brokerName   = AccountInfoString(ACCOUNT_COMPANY);
    string accountType  = GetAccountTypeLabel();
+   long   utcOffsetSec = GetServerUtcOffsetSec();
    long   serverTimeMs = (long)TimeCurrent() * 1000;
+   long   utcTimeMs    = ((long)TimeCurrent() - utcOffsetSec) * 1000;
 
    string json = StringFormat(
-      "{\"symbol\":\"%s\",\"bid\":%s,\"ask\":%s,\"spreadPoints\":%I64d,\"serverTimeMs\":%I64d,\"dailyOpen\":%s,\"balance\":%.2f,\"equity\":%.2f,\"currency\":\"%s\",\"leverage\":%d,\"contractSize\":%.2f,\"digits\":%d,\"pointSize\":%.5f,\"minVolume\":%.2f,\"maxVolume\":%.2f,\"volumeStep\":%.2f,\"server\":\"%s\",\"broker\":\"%s\",\"accountType\":\"%s\",\"login\":%I64d}",
+      "{\"symbol\":\"%s\",\"bid\":%s,\"ask\":%s,\"spreadPoints\":%I64d,\"timeMs\":%I64d,\"serverTimeMs\":%I64d,\"utcOffsetSec\":%I64d,\"dailyOpen\":%s,\"balance\":%.2f,\"equity\":%.2f,\"currency\":\"%s\",\"leverage\":%d,\"contractSize\":%.2f,\"digits\":%d,\"pointSize\":%.5f,\"minVolume\":%.2f,\"maxVolume\":%.2f,\"volumeStep\":%.2f,\"server\":\"%s\",\"broker\":\"%s\",\"accountType\":\"%s\",\"login\":%I64d}",
       g_symbol,
       DoubleToString(tick.bid, digits),
       DoubleToString(tick.ask, digits),
       spreadPoints,
+      utcTimeMs,
       serverTimeMs,
+      utcOffsetSec,
       DoubleToString(dailyOpen, digits),
       balance,
       equity,
@@ -155,11 +170,12 @@ void PushCandlesForTimeframe(string tfLabel, ENUM_TIMEFRAMES tf)
       return;
    }
 
-   int digits = (int)SymbolInfoInteger(g_symbol, SYMBOL_DIGITS);
+   int  digits       = (int)SymbolInfoInteger(g_symbol, SYMBOL_DIGITS);
+   long utcOffsetSec = GetServerUtcOffsetSec();
    string items = "";
    for(int i = 0; i < copied; i++)
    {
-      long timeMs = (long)rates[i].time * 1000;
+      long timeMs = ((long)rates[i].time - utcOffsetSec) * 1000;
       string row = StringFormat(
          "{\"timeMs\":%I64d,\"open\":%s,\"high\":%s,\"low\":%s,\"close\":%s,\"volume\":%I64d}",
          timeMs,
@@ -174,8 +190,8 @@ void PushCandlesForTimeframe(string tfLabel, ENUM_TIMEFRAMES tf)
    }
 
    string payload = StringFormat(
-      "{\"symbol\":\"%s\",\"timeframe\":\"%s\",\"candles\":[%s]}",
-      g_symbol, tfLabel, items
+      "{\"symbol\":\"%s\",\"timeframe\":\"%s\",\"utcNormalized\":true,\"utcOffsetSec\":%I64d,\"candles\":[%s]}",
+      g_symbol, tfLabel, utcOffsetSec, items
    );
 
    PostJson(InpServerBaseUrl + "/api/mt5/candles", payload);

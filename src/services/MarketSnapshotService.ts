@@ -58,6 +58,7 @@ export class MarketSnapshotService {
     return this.tickAnalyzer.analyze({
       maxSpreadPoints: this.config.maxSpreadPoints,
       fallbackSpreadPoints,
+      pointSize: this.getBrokerSpec().pointSize,
       nowMs,
     });
   }
@@ -75,7 +76,7 @@ export class MarketSnapshotService {
     try {
       const tick = await this.provider.getTick();
       const spec = this.getBrokerSpec();
-      this.tickAnalyzer.recordTick(tick);
+      this.tickAnalyzer.recordTick(tick, spec.pointSize);
       this.feedMonitor.recordTick({
         timestampMs: tick.timestampMs,
         symbol: tick.symbol,

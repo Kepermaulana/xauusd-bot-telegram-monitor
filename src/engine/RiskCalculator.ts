@@ -17,6 +17,9 @@ export interface LotCalculationResult {
   riskUsd: number;
   slDistancePrice: number;
   recommendedLot: number;
+  minLotClamped?: boolean;
+  actualRiskUsd?: number;
+  actualRiskPercent?: number;
 }
 
 export interface TradePlanInput {
@@ -27,6 +30,7 @@ export interface TradePlanInput {
   equityUsd: number;
   riskPercent: number;
   pointSize: number;
+  digits?: number;
   contractSize?: number;
   minLot?: number;
   maxLot?: number;
@@ -44,6 +48,9 @@ export interface TradePlanResult {
   rrrTp2: number;
   recommendedLot: number;
   riskUsd: number;
+  minLotClamped?: boolean;
+  actualRiskUsd?: number;
+  actualRiskPercent?: number;
 }
 
 /**
@@ -69,12 +76,19 @@ export function calculateLotSize(input: LotCalculationInput): LotCalculationResu
   const stepDecimals =
     lotStep > 0 ? Math.max(2, Math.min(4, Math.round(-Math.log10(lotStep)))) : 2;
   const steppedLot = Math.floor((rawLot + 1e-12) / lotStep) * lotStep;
+  const minLotClamped = rawLot + 1e-12 < minLot;
   const clampedLot = Math.min(maxLot, Math.max(minLot, roundPrice(steppedLot, stepDecimals)));
+  const actualRiskUsd = roundPrice(clampedLot * input.slDistancePrice * contractSize, 2);
+  const actualRiskPercent =
+    input.equityUsd > 0 ? roundPrice((actualRiskUsd / input.equityUsd) * 100, 2) : 0;
 
   return {
     riskUsd,
-    slDistancePrice: roundPrice(input.slDistancePrice, 2),
+    slDistancePrice: roundPrice(input.slDistancePrice, 3),
     recommendedLot: clampedLot,
+    minLotClamped,
+    actualRiskUsd,
+    actualRiskPercent,
   };
 }
 
@@ -82,6 +96,7 @@ export function calculateLotSize(input: LotCalculationInput): LotCalculationResu
  * Builds Stop Loss (max(ATR*1.5, SwingDistance)), TP1 (1:1.5), TP2 (1:2.5), and Lot Size.
  */
 export function calculateTradePlan(input: TradePlanInput): TradePlanResult {
+  const digits = input.digits ?? 2;
   const atrStop = input.atr * 1.5;
 
   let swingDistance = 0;
@@ -93,24 +108,24 @@ export function calculateTradePlan(input: TradePlanInput): TradePlanResult {
     }
   }
 
-  const slDistancePrice = roundPrice(Math.max(atrStop, swingDistance), 2);
+  const slDistancePrice = roundPrice(Math.max(atrStop, swingDistance), digits);
   const stopLoss =
     input.side === 'BUY'
-      ? roundPrice(input.entry - slDistancePrice, 2)
-      : roundPrice(input.entry + slDistancePrice, 2);
+      ? roundPrice(input.entry - slDistancePrice, digits)
+      : roundPrice(input.entry + slDistancePrice, digits);
 
   const rrr = 1.5;
   const rrrTp2 = 2.5;
 
   const takeProfit1 =
     input.side === 'BUY'
-      ? roundPrice(input.entry + slDistancePrice * rrr, 2)
-      : roundPrice(input.entry - slDistancePrice * rrr, 2);
+      ? roundPrice(input.entry + slDistancePrice * rrr, digits)
+      : roundPrice(input.entry - slDistancePrice * rrr, digits);
 
   const takeProfit2 =
     input.side === 'BUY'
-      ? roundPrice(input.entry + slDistancePrice * rrrTp2, 2)
-      : roundPrice(input.entry - slDistancePrice * rrrTp2, 2);
+      ? roundPrice(input.entry + slDistancePrice * rrrTp2, digits)
+      : roundPrice(input.entry - slDistancePrice * rrrTp2, digits);
 
   const lotCalc = calculateLotSize({
     equityUsd: input.equityUsd,
@@ -125,7 +140,7 @@ export function calculateTradePlan(input: TradePlanInput): TradePlanResult {
   const slPoints = input.pointSize > 0 ? Math.round(slDistancePrice / input.pointSize) : 0;
 
   return {
-    entry: roundPrice(input.entry, 2),
+    entry: roundPrice(input.entry, digits),
     stopLoss,
     takeProfit1,
     takeProfit2,
@@ -135,5 +150,8 @@ export function calculateTradePlan(input: TradePlanInput): TradePlanResult {
     rrrTp2,
     recommendedLot: lotCalc.recommendedLot,
     riskUsd: lotCalc.riskUsd,
+    minLotClamped: lotCalc.minLotClamped,
+    actualRiskUsd: lotCalc.actualRiskUsd,
+    actualRiskPercent: lotCalc.actualRiskPercent,
   };
 }

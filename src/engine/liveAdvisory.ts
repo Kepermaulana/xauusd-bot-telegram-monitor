@@ -12,8 +12,17 @@ import {
   computeIntradayVwapContext,
   IntradayVwapContext,
 } from '../indicators/vwapCalculator.js';
-import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  Candle,
+  getClosedCandlesForTimeframe,
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+  STANDARD_XAU_POINT_SIZE,
+  TIMEFRAME_MS,
+} from '../providers/IMarketDataProvider.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
+import type { DecisionValidationResult } from './decisionValidator.js';
 import { CalendarCheckResult, CalendarStatus, resolveEventTier } from './economicCalendar.js';
 import { FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
 import {
@@ -25,6 +34,7 @@ import {
 import { TradePlanResult } from './RiskCalculator.js';
 import { validateTradeRisk } from './riskEngine.js';
 import { evaluateTradingSession, SessionEvaluation } from './sessionFilter.js';
+import { StrategyMode } from './strategyModeStore.js';
 import { detectLiquiditySweep } from './technicalAnalyzer.js';
 import { TickMicrostructureSnapshot } from './tickMicrostructureAnalyzer.js';
 import { SignalSide } from './TradeSignal.js';
@@ -37,6 +47,8 @@ export interface MarketOverview {
   bid: number;
   ask: number;
   spreadPoints: number;
+  rawSpreadPoints?: number;
+  digits?: number;
   dailyChangePercent?: number;
   h4Trend: TrendDirection;
   h1Trend: TrendDirection;
@@ -66,6 +78,10 @@ export interface LiveAdvisoryQuantMeta {
   vwapContext: IntradayVwapContext;
   overextension: OverextensionGuardResult;
   calendarStatus: CalendarStatus;
+  strategyMode?: StrategyMode;
+  confluenceScore?: number;
+  decisionLabel?: string;
+  liquiditySweepDetail?: string | null;
   guardTag:
     | 'EARLY_IMPULSE'
     | 'PRE_NEWS_POSITIONING'
@@ -83,6 +99,7 @@ export interface LiveAdvisory {
   reasons: string[];
   spreadOk: boolean;
   plan: TradePlanResult | null;
+  minLotWarning?: string | null;
   quantMeta?: LiveAdvisoryQuantMeta;
 }
 
@@ -109,12 +126,32 @@ export function buildMarketOverview(
   tick: MarketTick,
   m15Candles: Candle[],
   h1Candles: Candle[],
-  h4Candles: Candle[]
+  h4Candles: Candle[],
+  options?: {
+    nowMs?: number;
+    digits?: number;
+    pointSize?: number;
+  }
 ): MarketOverview {
-  const h4Trend = classifyTrend(h4Candles);
-  const h1Trend = classifyTrend(h1Candles);
+  const digits = options?.digits ?? 2;
+  const pointSize = options?.pointSize ?? STANDARD_XAU_POINT_SIZE;
+  const evalM15 =
+    options?.nowMs !== undefined
+      ? getClosedCandlesForTimeframe(m15Candles, TIMEFRAME_MS.M15, options.nowMs)
+      : m15Candles;
+  const evalH1 =
+    options?.nowMs !== undefined
+      ? getClosedCandlesForTimeframe(h1Candles, TIMEFRAME_MS.H1, options.nowMs)
+      : h1Candles;
+  const evalH4 =
+    options?.nowMs !== undefined
+      ? getClosedCandlesForTimeframe(h4Candles, TIMEFRAME_MS.H4, options.nowMs)
+      : h4Candles;
 
-  const m15Closes = m15Candles.map((c) => c.close);
+  const h4Trend = classifyTrend(evalH4);
+  const h1Trend = classifyTrend(evalH1);
+
+  const m15Closes = evalM15.map((c) => c.close);
   const m15Ema50 =
     getLatestDefined(calculateEMA(m15Closes, STRATEGY_CONFIG.indicators.emaFastPeriod)) ??
     tick.bid;
@@ -123,19 +160,23 @@ export function buildMarketOverview(
     tick.bid;
   const m15Rsi14 =
     getLatestDefined(calculateRSI(m15Closes, STRATEGY_CONFIG.indicators.rsiPeriod)) ?? 50;
-  const m15Atr14 =
-    getLatestDefined(calculateATR(m15Candles, STRATEGY_CONFIG.indicators.atrPeriod)) ?? 1.5;
+  const m15Atr14 = roundPrice(
+    getLatestDefined(calculateATR(evalM15, STRATEGY_CONFIG.indicators.atrPeriod)) ??
+      getLatestDefined(calculateATR(evalH1, STRATEGY_CONFIG.indicators.atrPeriod)) ??
+      2.0,
+    2
+  );
 
-  // Use unified H4/H1 S/R detector first, falling back to M15 pivots when higher TFs lack swings
+  // Use unified H4/H1 S/R detector, falling back to M15 pivots only when H4/H1 lack swing structure
   const h4h1Sr = detectH4H1SupportResistance({
-    h4Candles,
-    h1Candles,
+    h4Candles: evalH4,
+    h1Candles: evalH1,
     referencePrice: tick.bid,
     atr14: m15Atr14,
   });
   const m15FallbackSr =
-    h4h1Sr.nearestSupport === null || h4h1Sr.nearestResistance === null
-      ? detectSupportResistance(m15Candles)
+    h4h1Sr.supports.length === 0 && h4h1Sr.resistances.length === 0
+      ? detectSupportResistance(evalM15)
       : null;
 
   const nearestSupport = h4h1Sr.nearestSupport ?? m15FallbackSr?.nearestSupport ?? null;
@@ -150,20 +191,212 @@ export function buildMarketOverview(
 
   return {
     symbol: tick.symbol,
-    bid: tick.bid,
-    ask: tick.ask,
-    spreadPoints: tick.spreadPoints,
+    bid: roundPrice(tick.bid, digits),
+    ask: roundPrice(tick.ask, digits),
+    spreadPoints: normalizeSpreadToStandardPoints(tick.spreadPoints, pointSize),
+    rawSpreadPoints: tick.spreadPoints,
+    digits,
     dailyChangePercent: tick.dailyChangePercent,
     h4Trend,
     h1Trend,
     m15Rsi14: roundPrice(m15Rsi14, 1),
-    m15Atr14: roundPrice(m15Atr14, 2),
-    m15Ema50: roundPrice(m15Ema50, 2),
-    m15Ema200: roundPrice(m15Ema200, 2),
-    nearestSupport,
-    nearestResistance,
+    m15Atr14: roundPrice(m15Atr14, digits),
+    m15Ema50: roundPrice(m15Ema50, digits),
+    m15Ema200: roundPrice(m15Ema200, digits),
+    nearestSupport: nearestSupport !== null ? roundPrice(nearestSupport, digits) : null,
+    nearestResistance: nearestResistance !== null ? roundPrice(nearestResistance, digits) : null,
     bias,
     timestampWib: formatDualWibMt5Timestamp(tick.timestampMs),
+  };
+}
+
+/**
+ * Single Source of Truth mapper translating DecisionValidator output into Live Monitor Advisory,
+ * ensuring /live, /analisa, and Auto-Signal always agree on trend, S/R, gates, guardrails, and SL/TP.
+ */
+export function buildLiveAdvisoryFromValidation(
+  result: DecisionValidationResult,
+  options?: {
+    m15Candles?: Candle[];
+    pointSize?: number;
+    digits?: number;
+  }
+): LiveAdvisory {
+  const digits = options?.digits ?? result.risk?.digits ?? 2;
+  const pointSize = options?.pointSize ?? STANDARD_XAU_POINT_SIZE;
+  const closedM15 = options?.m15Candles
+    ? getClosedCandlesForTimeframe(
+        options.m15Candles,
+        TIMEFRAME_MS.M15,
+        result.tick.timestampMs
+      )
+    : [];
+  const closes = closedM15.map((c) => c.close);
+  const m15Ema50 = roundPrice(
+    (closes.length > 0
+      ? getLatestDefined(calculateEMA(closes, STRATEGY_CONFIG.indicators.emaFastPeriod))
+      : null) ?? result.tick.bid,
+    digits
+  );
+  const m15Ema200 = roundPrice(
+    (closes.length > 0
+      ? getLatestDefined(calculateEMA(closes, STRATEGY_CONFIG.indicators.emaSlowPeriod))
+      : null) ?? result.tick.bid,
+    digits
+  );
+
+  const mapStruct = (t: string): TrendDirection =>
+    t === 'UPTREND' ? 'BULLISH' : t === 'DOWNTREND' ? 'BEARISH' : 'SIDEWAYS';
+
+  const h4Trend = mapStruct(result.technical.h4Structure.trend);
+  const h1Trend = mapStruct(result.technical.h1Structure.trend);
+  const bias: MarketBias =
+    result.decision === 'BUY' ||
+    result.retestPlan?.side === 'BUY' ||
+    (h4Trend === 'BULLISH' && h1Trend === 'BULLISH')
+      ? 'BULLISH BIAS'
+      : result.decision === 'SELL' ||
+          result.retestPlan?.side === 'SELL' ||
+          (h4Trend === 'BEARISH' && h1Trend === 'BEARISH')
+        ? 'BEARISH BIAS'
+        : 'WAIT & SEE';
+
+  const spreadPoints =
+    result.risk?.spreadPoints ?? normalizeSpreadToStandardPoints(result.tick.spreadPoints, pointSize);
+
+  const overview: MarketOverview = {
+    symbol: result.tick.symbol,
+    bid: roundPrice(result.tick.bid, digits),
+    ask: roundPrice(result.tick.ask, digits),
+    spreadPoints,
+    rawSpreadPoints: result.tick.spreadPoints,
+    digits,
+    dailyChangePercent: result.tick.dailyChangePercent,
+    h4Trend,
+    h1Trend,
+    m15Rsi14: result.technical.m15Rsi14,
+    m15Atr14: result.technical.atr14,
+    m15Ema50,
+    m15Ema200,
+    nearestSupport: result.technical.sr.nearestSupport,
+    nearestResistance: result.technical.sr.nearestResistance,
+    bias,
+    timestampWib: result.timestampWib,
+  };
+
+  const action: LiveAction =
+    result.decision === 'BUY' ? 'BUY' : result.decision === 'SELL' ? 'SELL' : 'WAIT';
+
+  const guardTag: LiveAdvisoryQuantMeta['guardTag'] = result.calendar.isBlackout
+    ? 'NEWS_BLACKOUT'
+    : result.calendar.isPreNewsCutoff
+      ? 'PRE_NEWS_CUTOFF'
+      : result.overextension.isOverextended
+        ? 'OVEREXTENDED'
+        : result.tier === 'PRE_NEWS_POSITIONING'
+          ? 'PRE_NEWS_POSITIONING'
+          : result.tier === 'TIER_2C_POST_NEWS'
+            ? 'POST_NEWS_MOMENTUM'
+            : result.tier === 'TIER_2B_EARLY_IMPULSE'
+              ? 'EARLY_IMPULSE'
+              : 'STANDARD';
+
+  let headline = '';
+  let reasons: string[] = [];
+
+  if ((result.decision === 'BUY' || result.decision === 'SELL') && result.signal) {
+    headline = `${result.decisionLabel} (Skor ${result.confluenceScore.total}/100 • ${result.strategyMode.toUpperCase()})`;
+    reasons = result.signal.reasons.slice(0, 4);
+  } else if (result.decision === 'WAIT_RETEST' && result.retestPlan) {
+    const rp = result.retestPlan;
+    headline = `WAIT RETEST ${rp.side} (${rp.zoneLow.toFixed(digits)}–${rp.zoneHigh.toFixed(digits)})`;
+    reasons = [
+      rp.reason,
+      `D1: ${result.technical.d1Structure.trend} | H4: ${result.technical.h4Structure.trend} | H1: ${result.technical.h1Structure.trend}`,
+      `Confluence Score: ${result.confluenceScore.total}/100 (Mode ${result.strategyMode.toUpperCase()})`,
+    ];
+  } else {
+    const blocker = !result.gate1Calendar.passed
+      ? result.gate1Calendar.detail
+      : !result.gate2TrendAndMacro.passed
+        ? result.gate2TrendAndMacro.detail
+        : !result.gate3EntryPoint.passed
+          ? result.gate3EntryPoint.detail
+          : !result.gate4Risk.passed
+            ? result.gate4Risk.detail
+            : `Skor ${result.confluenceScore.total}/100 belum memenuhi ambang masuk`;
+    headline = `WAIT & SEE — ${blocker}`;
+    reasons = [
+      `Gate 1 Kalender: ${result.gate1Calendar.passed ? 'OK' : result.gate1Calendar.detail}`,
+      `Gate 2 Struktur: D1 ${result.technical.d1Structure.trend} | H4 ${result.technical.h4Structure.trend} | H1 ${result.technical.h1Structure.trend} | Fund ${result.fundamental.score >= 0 ? '+' : ''}${result.fundamental.score}/3`,
+      `Gate 3 Konfirmasi: ${result.gate3EntryPoint.passed ? 'OK' : result.gate3EntryPoint.detail}`,
+      `Gate 4 Risk/Spread: ${result.gate4Risk.detail}`,
+    ];
+  }
+
+  let plan: TradePlanResult | null = null;
+  let minLotWarning: string | null = null;
+  if (result.risk && result.signal) {
+    plan = {
+      entry: result.risk.entry,
+      stopLoss: result.risk.stopLoss,
+      takeProfit1: result.risk.takeProfit1,
+      takeProfit2: result.risk.takeProfit2,
+      slDistancePrice: result.risk.slDistanceUsd,
+      slPoints: result.risk.slPoints,
+      rrr: result.risk.rrr,
+      rrrTp2: result.risk.rrrTp2,
+      recommendedLot: result.risk.recommendedLot,
+      riskUsd: result.risk.riskUsd,
+      minLotClamped: result.risk.minLotClamped,
+      actualRiskUsd: result.risk.actualRiskUsd,
+      actualRiskPercent: result.risk.actualRiskPercent,
+    };
+    if (result.risk.minLotClamped && result.risk.actualRiskPercent !== undefined) {
+      minLotWarning = `⚠️ Min lot clamp aktif: lot minimum ${result.risk.recommendedLot.toFixed(2)} menghasilkan risiko aktual ~${result.risk.actualRiskPercent}% (target ${result.effectiveRiskPercent}%).`;
+    }
+  } else if (result.decision === 'WAIT_RETEST' && result.retestPlan) {
+    const rp = result.retestPlan;
+    const slDist = roundPrice(Math.abs(rp.idealEntry - rp.stopLoss), digits);
+    plan = {
+      entry: rp.idealEntry,
+      stopLoss: rp.stopLoss,
+      takeProfit1: rp.takeProfit1,
+      takeProfit2: rp.takeProfit2,
+      slDistancePrice: slDist,
+      slPoints: pointSize > 0 ? Math.round(slDist / pointSize) : 0,
+      rrr: rp.projectedRrr,
+      rrrTp2: 3.0,
+      recommendedLot: rp.recommendedLot,
+      riskUsd: roundPrice(rp.recommendedLot * slDist * (result.risk?.contractSize ?? 100), 2),
+    };
+  }
+
+  const spreadOk =
+    result.gate4Risk.passed ||
+    (!result.tickMicrostructure.isSpreadAnomaly && result.gate1Calendar.passed);
+
+  return {
+    overview,
+    action,
+    headline,
+    reasons,
+    spreadOk,
+    plan,
+    minLotWarning,
+    quantMeta: {
+      session: result.session,
+      vwapContext: result.technical.vwapContext,
+      overextension: result.overextension,
+      calendarStatus: result.calendar.status,
+      strategyMode: result.strategyMode,
+      confluenceScore: result.confluenceScore.total,
+      decisionLabel: result.decisionLabel,
+      liquiditySweepDetail: result.technical.liquiditySweep.confirmed
+        ? result.technical.liquiditySweep.detail
+        : null,
+      guardTag,
+    },
   };
 }
 

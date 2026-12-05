@@ -83,3 +83,50 @@ export function calculateSpreadPoints(bid: number, ask: number, pointSize: numbe
   }
   return Math.max(0, Math.round((ask - bid) / pointSize));
 }
+
+export const STANDARD_XAU_POINT_SIZE = 0.01;
+
+/**
+ * Converts broker-native spread points to standard $0.01-equivalent XAU/USD points
+ * so spread thresholds behave consistently on both 2-decimal (0.01) and 3-decimal (0.001) brokers.
+ */
+export function normalizeSpreadToStandardPoints(
+  spreadPoints: number,
+  pointSize = STANDARD_XAU_POINT_SIZE
+): number {
+  if (!Number.isFinite(spreadPoints) || spreadPoints <= 0) {
+    return 0;
+  }
+  const safePointSize =
+    Number.isFinite(pointSize) && pointSize > 0 ? pointSize : STANDARD_XAU_POINT_SIZE;
+  return roundPrice((spreadPoints * safePointSize) / STANDARD_XAU_POINT_SIZE, 2);
+}
+
+/**
+ * Returns closed candles strictly excluding any currently forming bar.
+ * When nowMs is supplied, only drops the trailing bar if it is still open relative to nowMs
+ * (so providers pushing closed-only bars such as MT5 CopyRates(..., shift=1) never lose a valid closed bar).
+ */
+export function getClosedCandlesForTimeframe(
+  candles: Candle[],
+  tfMs: number,
+  nowMs?: number
+): Candle[] {
+  if (candles.length === 0) {
+    return [];
+  }
+  if (nowMs === undefined || !Number.isFinite(nowMs)) {
+    return candles.length > 1 ? candles.slice(0, -1) : candles;
+  }
+  const clockSkewToleranceMs = 60_000;
+  let endIndex = candles.length;
+  while (endIndex > 0) {
+    const candidate = candles[endIndex - 1];
+    if (candidate.timeMs <= nowMs + clockSkewToleranceMs && candidate.timeMs + tfMs > nowMs) {
+      endIndex -= 1;
+    } else {
+      break;
+    }
+  }
+  return endIndex === candles.length ? candles : candles.slice(0, endIndex);
+}

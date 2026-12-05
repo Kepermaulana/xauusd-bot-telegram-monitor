@@ -1,11 +1,17 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
-import { MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+  STANDARD_XAU_POINT_SIZE,
+} from '../providers/IMarketDataProvider.js';
 import { SignalSide } from './TradeSignal.js';
 
 export interface TickSample {
   timestampMs: number;
   midPrice: number;
   spreadPoints: number;
+  pointSize?: number;
 }
 
 export interface TickMicrostructureSnapshot {
@@ -72,12 +78,14 @@ export class TickMicrostructureAnalyzer {
   }
 
   public recordTick(
-    tick: Pick<MarketTick, 'bid' | 'ask' | 'spreadPoints' | 'timestampMs'>
+    tick: Pick<MarketTick, 'bid' | 'ask' | 'spreadPoints' | 'timestampMs'>,
+    pointSize?: number
   ): void {
     const sample: TickSample = {
       timestampMs: tick.timestampMs,
       midPrice: (tick.bid + tick.ask) / 2,
       spreadPoints: tick.spreadPoints,
+      pointSize,
     };
     this.buffer[this.writeIndex] = sample;
     this.writeIndex = (this.writeIndex + 1) % this.capacity;
@@ -105,11 +113,13 @@ export class TickMicrostructureAnalyzer {
   public analyze(params: {
     maxSpreadPoints: number;
     fallbackSpreadPoints?: number;
+    pointSize?: number;
     nowMs?: number;
   }): TickMicrostructureSnapshot {
     const ordered = this.getOrderedSamples();
     const latest = ordered[ordered.length - 1];
     const nowMs = params.nowMs ?? latest?.timestampMs ?? Date.now();
+    const defaultPointSize = params.pointSize ?? STANDARD_XAU_POINT_SIZE;
 
     const baselineCutoff = nowMs - STRATEGY_CONFIG.tickMicrostructure.baselineWindowMs;
     const recentCutoff = nowMs - STRATEGY_CONFIG.tickMicrostructure.recentWindowMs;
@@ -123,15 +133,40 @@ export class TickMicrostructureAnalyzer {
     const ticksPerMinute60s = ticksLast60s;
 
     let baselineTicksPerMinute = 0;
-    let velocityRatio = 1;
+    let freqVelocityRatio = 1;
+    let priceDisplacementRatio = 1;
     if (baselineSamples.length >= 2) {
       const oldestMs = baselineSamples[0].timestampMs;
       const spanMinutes = Math.max(1, Math.min(15, (nowMs - oldestMs) / 60_000));
       baselineTicksPerMinute = roundPrice(baselineSamples.length / spanMinutes, 2);
       if (baselineTicksPerMinute > 0) {
-        velocityRatio = roundPrice(ticksPerMinute60s / baselineTicksPerMinute, 2);
+        freqVelocityRatio = roundPrice(ticksPerMinute60s / baselineTicksPerMinute, 2);
+      }
+
+      // Compute price displacement speed ($/min) so periodic 5s polling still detects breakout impulses
+      if (baselineSamples.length >= 4 && recent60s.length >= 2) {
+        let baselinePathUsd = 0;
+        for (let i = 1; i < baselineSamples.length; i++) {
+          baselinePathUsd += Math.abs(
+            baselineSamples[i].midPrice - baselineSamples[i - 1].midPrice
+          );
+        }
+        let recentPathUsd = 0;
+        for (let i = 1; i < recent60s.length; i++) {
+          recentPathUsd += Math.abs(recent60s[i].midPrice - recent60s[i - 1].midPrice);
+        }
+        const recentSpanMinutes = Math.max(
+          1,
+          (recent60s[recent60s.length - 1].timestampMs - recent60s[0].timestampMs) / 60_000
+        );
+        const recentRateUsdPerMin = recentPathUsd / recentSpanMinutes;
+        const baselineRateUsdPerMin = baselinePathUsd / spanMinutes;
+        if (recentPathUsd >= 0.25 && baselineRateUsdPerMin > 0.05) {
+          priceDisplacementRatio = roundPrice(recentRateUsdPerMin / baselineRateUsdPerMin, 2);
+        }
       }
     }
+    const velocityRatio = Math.max(freqVelocityRatio, priceDisplacementRatio);
 
     const velocityLabel: 'Aktif' | 'Normal' | 'Sepi' =
       velocityRatio >= STRATEGY_CONFIG.tickMicrostructure.activeVelocityRatio
@@ -165,10 +200,16 @@ export class TickMicrostructureAnalyzer {
           ? 'Bearish'
           : 'Netral';
 
-    const currentSpreadPoints =
-      latest?.spreadPoints ?? params.fallbackSpreadPoints ?? 0;
+    const currentSpreadPoints = normalizeSpreadToStandardPoints(
+      latest?.spreadPoints ?? params.fallbackSpreadPoints ?? 0,
+      latest?.pointSize ?? defaultPointSize
+    );
     const medianSpreadPoints = roundPrice(
-      computeMedian(baselineSamples.map((s) => s.spreadPoints)),
+      computeMedian(
+        baselineSamples.map((s) =>
+          normalizeSpreadToStandardPoints(s.spreadPoints, s.pointSize ?? defaultPointSize)
+        )
+      ),
       1
     );
 

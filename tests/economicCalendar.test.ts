@@ -415,6 +415,12 @@ describe('Comprehensive XAU-Sensitive USD News Promotion, Compact Guard & /news 
     expect(res2155.gate1Calendar.detail).toContain('Compact Guard T-10m s/d T+5m');
     expect(res2155.signal).toBeNull();
 
+    // Keep forming M15 candle anchored to current 22:00-22:15 window for t2206 evaluation
+    const m15At2206 = [
+      ...m15.slice(0, 79),
+      { ...m15[79], timeMs: uomReleaseMs },
+    ];
+
     // Post-release 22:06 WIB (T+6m): wide spread (33 pts > 1.5x 20 pts median) blocks; normal spread (20 pts) passes
     micro.recordTick({ bid: 2649.0, ask: 2649.33, spreadPoints: 33, timestampMs: t2206 });
     const res2206Wide = await validator.validate({
@@ -423,7 +429,7 @@ describe('Comprehensive XAU-Sensitive USD News Promotion, Compact Guard & /news 
       d1Candles: d1,
       h4Candles: h4,
       h1Candles: h1,
-      m15Candles: m15,
+      m15Candles: m15At2206,
       equityUsd: 1000,
       riskPercent: 1.0,
       pointSize: 0.01,
@@ -441,7 +447,7 @@ describe('Comprehensive XAU-Sensitive USD News Promotion, Compact Guard & /news 
       d1Candles: d1,
       h4Candles: h4,
       h1Candles: h1,
-      m15Candles: m15,
+      m15Candles: m15At2206,
       equityUsd: 1000,
       riskPercent: 1.0,
       pointSize: 0.01,

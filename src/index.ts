@@ -7,10 +7,13 @@ import { QuickChartService } from './chart/QuickChartService.js';
 import { loadConfig } from './config/env.js';
 import { STRATEGY_CONFIG } from './config/strategyConfig.js';
 import { AlertManager } from './engine/AlertManager.js';
-import { DecisionValidator } from './engine/decisionValidator.js';
+import {
+  AutoSignalCheckResult,
+  DecisionValidationResult,
+  DecisionValidator,
+} from './engine/decisionValidator.js';
 import { EconomicCalendarService } from './engine/economicCalendar.js';
-import { evaluateFundamental } from './engine/fundamentalAnalyzer.js';
-import { buildLiveAdvisory } from './engine/liveAdvisory.js';
+import { buildLiveAdvisoryFromValidation } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
 import { dispatchPendingPreNewsReminders } from './engine/preNewsPositioning.js';
 import { SessionReminderTracker } from './engine/sessionReminder.js';
@@ -197,73 +200,70 @@ async function bootstrap(): Promise<void> {
     }
 
     const snap = await snapshotService.fetchFullAnalysisSnapshot(tick);
+    const shouldRunAutoSignal = bot.isAutoSignalEnabled() && !feedEval.signalBlocked;
 
-    if (bot.isLiveMonitorEnabled()) {
-      const nowMs = Date.now();
-      const [liveCalendar, liveDxy] = await Promise.all([
-        calendarService.checkCalendar(nowMs).catch(() => undefined),
-        dxyProvider.getDxySnapshot().catch(() => undefined),
-      ]);
-      const liveFundamental = liveDxy
-        ? evaluateFundamental(liveDxy, macroStore.getState())
-        : undefined;
-      const advisory = buildLiveAdvisory({
+    let sharedValidation: DecisionValidationResult | null = null;
+    let autoCheck: AutoSignalCheckResult | null = null;
+
+    if (shouldRunAutoSignal) {
+      autoCheck = await decisionValidator.evaluateForAutoSignal({
+        symbol: snap.spec.symbol,
         tick: snap.tick,
-        m15Candles: snap.m15,
-        h1Candles: snap.h1,
+        d1Candles: snap.d1,
         h4Candles: snap.h4,
+        h1Candles: snap.h1,
+        m15Candles: snap.m15,
+        m5Candles: snap.m5,
         equityUsd: snap.equityUsd,
         riskPercent: config.defaultRiskPercent,
         pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
         maxSpreadPoints: config.maxSpreadPoints,
         contractSize: snap.spec.contractSize,
         minLot: snap.spec.minVolume,
         maxLot: snap.spec.maxVolume,
         lotStep: snap.spec.volumeStep,
-        quantContext: {
-          m5Candles: snap.m5,
-          d1Candles: snap.d1,
-          calendar: liveCalendar,
-          fundamental: liveFundamental,
-          tickMicrostructure: snapshotService.getTickMicrostructureSnapshot(
-            snap.tick.spreadPoints,
-            nowMs
-          ),
-          nowMs,
-        },
       });
-      await bot.syncLiveMonitor(advisory);
-    }
-
-    if (!bot.isAutoSignalEnabled()) {
-      return;
-    }
-
-    if (feedEval.signalBlocked) {
+      sharedValidation = autoCheck.validation;
+    } else if (bot.isAutoSignalEnabled() && feedEval.signalBlocked) {
       logger.debug('Auto signal diblokir oleh FeedHealthMonitor', {
         status: feedEval.status,
         reason: feedEval.blockReason,
       });
-      return;
     }
 
-    const autoCheck = await decisionValidator.evaluateForAutoSignal({
-      symbol: snap.spec.symbol,
-      tick: snap.tick,
-      d1Candles: snap.d1,
-      h4Candles: snap.h4,
-      h1Candles: snap.h1,
-      m15Candles: snap.m15,
-      m5Candles: snap.m5,
-      equityUsd: snap.equityUsd,
-      riskPercent: config.defaultRiskPercent,
-      pointSize: snap.spec.pointSize,
-      maxSpreadPoints: config.maxSpreadPoints,
-      contractSize: snap.spec.contractSize,
-      minLot: snap.spec.minVolume,
-      maxLot: snap.spec.maxVolume,
-      lotStep: snap.spec.volumeStep,
-    });
+    if (bot.isLiveMonitorEnabled()) {
+      const liveValidation =
+        sharedValidation ??
+        (await decisionValidator.validate({
+          symbol: snap.spec.symbol,
+          tick: snap.tick,
+          d1Candles: snap.d1,
+          h4Candles: snap.h4,
+          h1Candles: snap.h1,
+          m15Candles: snap.m15,
+          m5Candles: snap.m5,
+          equityUsd: snap.equityUsd,
+          riskPercent: config.defaultRiskPercent,
+          pointSize: snap.spec.pointSize,
+          digits: snap.spec.digits,
+          maxSpreadPoints: config.maxSpreadPoints,
+          contractSize: snap.spec.contractSize,
+          minLot: snap.spec.minVolume,
+          maxLot: snap.spec.maxVolume,
+          lotStep: snap.spec.volumeStep,
+        }));
+      const advisory = buildLiveAdvisoryFromValidation(liveValidation, {
+        m15Candles: snap.m15,
+        pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
+      });
+      await bot.syncLiveMonitor(advisory);
+    }
+
+    if (!autoCheck) {
+      return;
+    }
 
     if (autoCheck.blackoutAlertMessage) {
       await bot.sendVolatilityAlert(autoCheck.blackoutAlertMessage);

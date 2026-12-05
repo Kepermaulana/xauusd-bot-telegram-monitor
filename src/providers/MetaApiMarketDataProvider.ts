@@ -17,6 +17,7 @@ import {
   resolveGoldSymbol,
 } from './symbolResolver.js';
 import { createLogger } from '../utils/logger.js';
+import { getServerTradingDayKey } from '../indicators/vwapCalculator.js';
 
 const logger = createLogger('MetaApiProvider');
 
@@ -358,20 +359,31 @@ export class MetaApiMarketDataProvider implements IMarketDataProvider {
 
       let dailyOpen: number | undefined;
       let dailyChangePercent: number | undefined;
-      const utcDayKey = new Date(timestampMs).toISOString().slice(0, 10);
+      const tradingDayKey = getServerTradingDayKey(timestampMs);
       if (
         this.cachedDailyOpen &&
-        this.cachedDailyOpen.dayKey === utcDayKey &&
+        this.cachedDailyOpen.dayKey === tradingDayKey &&
         timestampMs < this.cachedDailyOpen.expiresAtMs
       ) {
         dailyOpen = this.cachedDailyOpen.value;
       } else {
         try {
-          const h4 = await this.getCandles('H4', 6);
-          if (h4.length > 0) {
-            dailyOpen = h4[0].open;
+          const h1 = await this.getCandles('H1', 28);
+          const todayBars = h1
+            .filter((c) => getServerTradingDayKey(c.timeMs) === tradingDayKey)
+            .sort((a, b) => a.timeMs - b.timeMs);
+          if (todayBars.length > 0) {
+            dailyOpen = todayBars[0].open;
+          } else {
+            const d1 = await this.getCandles('D1', 2);
+            const todayD1 = d1.find((c) => getServerTradingDayKey(c.timeMs) === tradingDayKey);
+            if (todayD1) {
+              dailyOpen = todayD1.open;
+            }
+          }
+          if (dailyOpen !== undefined) {
             this.cachedDailyOpen = {
-              dayKey: utcDayKey,
+              dayKey: tradingDayKey,
               value: dailyOpen,
               expiresAtMs: timestampMs + 15 * 60 * 1000,
             };

@@ -16,9 +16,13 @@ function makeSwingWave(
   startPrice: number,
   trendPerBar: number,
   tfMs: number,
-  amplitude = 6
+  amplitude = 6,
+  anchorNowMs?: number
 ): Candle[] {
-  const base = 1_760_000_000_000;
+  const base =
+    anchorNowMs !== undefined
+      ? Math.floor(anchorNowMs / tfMs) * tfMs - (count - 1) * tfMs
+      : 1_760_000_000_000;
   return Array.from({ length: count }, (_, i) => {
     const wave = Math.sin((i / 10) * Math.PI * 2) * amplitude;
     const prevWave = Math.sin(((i - 1) / 10) * Math.PI * 2) * amplitude;
@@ -159,10 +163,10 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
       cooldownMinutes: 30,
     });
 
-    const d1 = makeSwingWave(50, 2400, 3.0, TIMEFRAME_MS.D1, 10);
-    const h4 = makeSwingWave(60, 2540, 1.8, TIMEFRAME_MS.H4, 8);
+    const d1 = makeSwingWave(50, 2400, 3.0, TIMEFRAME_MS.D1, 10, nowMs);
+    const h4 = makeSwingWave(60, 2540, 1.8, TIMEFRAME_MS.H4, 8, nowMs);
     // Construct H1 with an explicit pivot low support at 2645.0
-    const h1 = makeSwingWave(80, 2610, 0.5, TIMEFRAME_MS.H1, 4);
+    const h1 = makeSwingWave(80, 2610, 0.5, TIMEFRAME_MS.H1, 4, nowMs);
     h1[70] = { timeMs: h1[70].timeMs, open: 2648, high: 2649, low: 2647, close: 2647.5, volume: 400 };
     h1[71] = { timeMs: h1[71].timeMs, open: 2647.5, high: 2648, low: 2646, close: 2646.5, volume: 400 };
     h1[72] = { timeMs: h1[72].timeMs, open: 2646.5, high: 2647, low: 2645.0, close: 2646.0, volume: 500 }; // pivot low 2645
@@ -170,7 +174,7 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     h1[74] = { timeMs: h1[74].timeMs, open: 2648.5, high: 2651, low: 2648.0, close: 2650.0, volume: 450 };
 
     // M15 with RSI in healthy pullback (35-55) and Bullish Engulfing touching 2645.0 support
-    const m15 = makeSwingWave(80, 2658, -0.15, TIMEFRAME_MS.M15, 1.2);
+    const m15 = makeSwingWave(80, 2658, -0.15, TIMEFRAME_MS.M15, 1.2, nowMs);
     // Index 77 (prev closed): bearish pullback into 2645.5
     m15[77] = { timeMs: m15[77].timeMs, open: 2648.0, high: 2648.5, low: 2645.2, close: 2645.6, volume: 600 };
     // Index 78 (latest closed): bullish engulfing touching 2645.0
@@ -247,10 +251,10 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     });
 
     // D1 still UPTREND (HH/HL)
-    const d1 = makeSwingWave(50, 3550, 3.0, TIMEFRAME_MS.D1, 10);
+    const d1 = makeSwingWave(50, 3550, 3.0, TIMEFRAME_MS.D1, 10, nowMs);
 
     // H4 downtrend rejecting 3756 resistance with support below at 3740
-    const h4 = makeSwingWave(60, 3825, -1.25, TIMEFRAME_MS.H4, 6);
+    const h4 = makeSwingWave(60, 3825, -1.25, TIMEFRAME_MS.H4, 6, nowMs);
     h4[50] = { timeMs: h4[50].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 500 };
     h4[51] = { timeMs: h4[51].timeMs, open: 3744.5, high: 3745, low: 3742, close: 3743, volume: 500 };
     h4[52] = { timeMs: h4[52].timeMs, open: 3743, high: 3744, low: 3740.0, close: 3742.0, volume: 600 }; // pivot low 3740
@@ -263,7 +267,7 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     h4[59] = { timeMs: h4[59].timeMs, open: 3749, high: 3749.5, low: 3748.5, close: 3749, volume: 200 };
 
     // H1 downtrend with clear support at 3742.0 (so direct entry at 3749 has RRR < 1.5!) and resistance at 3756.0
-    const h1 = makeSwingWave(80, 3810, -0.75, TIMEFRAME_MS.H1, 3);
+    const h1 = makeSwingWave(80, 3810, -0.75, TIMEFRAME_MS.H1, 3, nowMs);
     h1[70] = { timeMs: h1[70].timeMs, open: 3746, high: 3747, low: 3744, close: 3744.5, volume: 400 };
     h1[71] = { timeMs: h1[71].timeMs, open: 3744.5, high: 3745, low: 3743, close: 3743.5, volume: 400 };
     h1[72] = { timeMs: h1[72].timeMs, open: 3743.5, high: 3744, low: 3742.0, close: 3743.0, volume: 500 }; // pivot low 3742
@@ -276,7 +280,7 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     h1[79] = { timeMs: h1[79].timeMs, open: 3749.0, high: 3749.5, low: 3748.5, close: 3749.0, volume: 200 };
 
     // M15 sharp drop 3756 -> 3749 (ATR ~ 2.0, drop = $7.00 >= 1.2 * ATR)
-    const m15 = makeSwingWave(80, 3760, -0.08, TIMEFRAME_MS.M15, 0.9);
+    const m15 = makeSwingWave(80, 3760, -0.08, TIMEFRAME_MS.M15, 0.9, nowMs);
     m15[74] = { timeMs: m15[74].timeMs, open: 3752.0, high: 3753.0, low: 3751.5, close: 3752.8, volume: 500 };
     m15[75] = { timeMs: m15[75].timeMs, open: 3752.8, high: 3756.0, low: 3752.5, close: 3755.2, volume: 800 };
     m15[76] = { timeMs: m15[76].timeMs, open: 3755.2, high: 3755.5, low: 3752.0, close: 3752.3, volume: 900 };

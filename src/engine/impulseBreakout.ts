@@ -2,7 +2,15 @@ import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { detectH4H1SupportResistance, SRDetectionResult } from '../indicators/srDetector.js';
 import { calculateATR, getLatestDefined } from '../indicators/technical.js';
 import { getServerTradingDayKey, IntradayVwapContext } from '../indicators/vwapCalculator.js';
-import { Candle, MarketTick, roundPrice, TIMEFRAME_MS } from '../providers/IMarketDataProvider.js';
+import {
+  Candle,
+  getClosedCandlesForTimeframe,
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+  STANDARD_XAU_POINT_SIZE,
+  TIMEFRAME_MS,
+} from '../providers/IMarketDataProvider.js';
 import { WIB_TIMEZONE } from '../utils/time.js';
 import { EconomicEvent } from './economicCalendar.js';
 import { FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
@@ -10,6 +18,8 @@ import { SessionEvaluation } from './sessionFilter.js';
 import { LiquiditySweepResult } from './technicalAnalyzer.js';
 import { TickMicrostructureSnapshot } from './tickMicrostructureAnalyzer.js';
 import { SignalSide } from './TradeSignal.js';
+
+export { getClosedCandlesForTimeframe };
 
 export interface PostNewsContinuationResult {
   activeWindow: boolean;
@@ -81,25 +91,6 @@ export function computeCandleBodyEfficiency(candle: Candle): number {
     return 0;
   }
   return roundPrice(Math.abs(candle.close - candle.open) / range, 3);
-}
-
-/**
- * Returns closed candles strictly excluding any currently forming bar.
- */
-export function getClosedCandlesForTimeframe(
-  candles: Candle[],
-  tfMs: number,
-  nowMs: number
-): Candle[] {
-  if (candles.length === 0) {
-    return [];
-  }
-  const last = candles[candles.length - 1];
-  // If last bar has not yet completed relative to nowMs, exclude it (anti-repainting)
-  if (last.timeMs <= nowMs && last.timeMs + tfMs > nowMs) {
-    return candles.slice(0, -1);
-  }
-  return candles;
 }
 
 function resolveSessionStartMinutes(session: SessionEvaluation): number {
@@ -268,9 +259,13 @@ export function evaluateEarlyImpulseBreakout(params: {
   session: SessionEvaluation;
   overextension: OverextensionGuardResult;
   maxSpreadPoints: number;
+  pointSize?: number;
+  digits?: number;
   nowMs: number;
 }): EarlyImpulseEvaluation {
   const cfg = STRATEGY_CONFIG.earlyImpulse;
+  const pointSize = params.pointSize ?? STANDARD_XAU_POINT_SIZE;
+  const digits = params.digits ?? 2;
   const useM5 = Boolean(params.m5Candles && params.m5Candles.length >= 20);
   const timeframe: 'M5' | 'M15' = useM5 ? 'M5' : 'M15';
   const rawBars = useM5 ? params.m5Candles! : params.m15Candles;
@@ -447,13 +442,14 @@ export function evaluateEarlyImpulseBreakout(params: {
     };
   }
 
-  // Live Tick Velocity, Directional Pressure & Spread Safety
+  // Live Tick Velocity (or closed candle volume expansion on periodic polling), Directional Pressure & Spread Safety
   const micro = params.tickMicrostructure;
-  if (micro.isSpreadAnomaly || params.tick.spreadPoints > params.maxSpreadPoints) {
+  const standardSpreadPoints = normalizeSpreadToStandardPoints(params.tick.spreadPoints, pointSize);
+  if (micro.isSpreadAnomaly || standardSpreadPoints > params.maxSpreadPoints) {
     return {
       ...emptyResult(
         micro.spreadAnomalyReason ??
-          `Spread ${params.tick.spreadPoints} pts > batas ${params.maxSpreadPoints} pts`
+          `Spread ${standardSpreadPoints} pts > batas ${params.maxSpreadPoints} pts`
       ),
       breakoutBar,
       brokenLevel,
@@ -466,7 +462,22 @@ export function evaluateEarlyImpulseBreakout(params: {
     };
   }
 
-  if (micro.sampleCount < 3 || micro.velocityRatio < cfg.minTickVelocityRatio) {
+  const priorVolumes = priorHistory
+    .slice(-10)
+    .map((b) => b.volume)
+    .filter((v) => v > 0);
+  const avgPriorVolume =
+    priorVolumes.length >= 3
+      ? priorVolumes.reduce((sum, v) => sum + v, 0) / priorVolumes.length
+      : 0;
+  const hasCandleVolumeSpike =
+    avgPriorVolume > 0 && breakoutBar.volume >= avgPriorVolume * 1.5;
+
+  const velocityPassed =
+    (micro.sampleCount >= 3 && micro.velocityRatio >= cfg.minTickVelocityRatio) ||
+    hasCandleVolumeSpike;
+
+  if (!velocityPassed) {
     return {
       ...emptyResult(
         `Tick velocity ${micro.velocityRatio.toFixed(2)}x < ${cfg.minTickVelocityRatio}x (sample ${micro.sampleCount})`
@@ -486,8 +497,12 @@ export function evaluateEarlyImpulseBreakout(params: {
     candidateSide === 'BUY'
       ? micro.netTickPressure >= cfg.minNetTickPressure
       : micro.netTickPressure <= -cfg.minNetTickPressure;
+  const pressureOpposed =
+    candidateSide === 'BUY'
+      ? micro.netTickPressure <= -cfg.minNetTickPressure
+      : micro.netTickPressure >= cfg.minNetTickPressure;
 
-  if (!pressureAligned) {
+  if (!pressureAligned && !(hasCandleVolumeSpike && !pressureOpposed)) {
     return {
       ...emptyResult(
         `Net tick pressure (${micro.netTickPressure.toFixed(2)}) belum mengonfirmasi ${candidateSide}`
@@ -549,14 +564,20 @@ export function evaluateEarlyImpulseBreakout(params: {
   const entry = candidateSide === 'BUY' ? params.tick.ask : params.tick.bid;
   const slDist = Math.max(STRATEGY_CONFIG.risk.slFallbackMinUsd, tfAtr14 * cfg.slAtrMultiplier);
   const suggestedSlPrice =
-    candidateSide === 'BUY' ? roundPrice(entry - slDist, 2) : roundPrice(entry + slDist, 2);
+    candidateSide === 'BUY'
+      ? roundPrice(entry - slDist, digits)
+      : roundPrice(entry + slDist, digits);
 
+  const volumeRatio =
+    avgPriorVolume > 0 ? roundPrice(breakoutBar.volume / avgPriorVolume, 2) : 0;
   const reasons = [
-    `Breakout ${timeframe} menembus ${brokenLevelLabel} (${brokenLevel.toFixed(2)})`,
+    `Breakout ${timeframe} menembus ${brokenLevelLabel} (${brokenLevel.toFixed(digits)})`,
     ...(hadOpposingSweep ? ['Didahului Liquidity Sweep sisi berlawanan'] : []),
     ...(hadCompression ? ['Didahului kompresi volatilitas'] : []),
     `Conviction ${timeframe}: Body Efficiency ${(bodyEfficiency * 100).toFixed(0)}%, Range ${atrMultiple.toFixed(2)}x ATR(14)`,
-    `Tick Velocity ${micro.velocityRatio.toFixed(2)}x | Net Pressure ${micro.netTickPressure >= 0 ? '+' : ''}${micro.netTickPressure.toFixed(2)}`,
+    hasCandleVolumeSpike && micro.velocityRatio < cfg.minTickVelocityRatio
+      ? `Volume Breakout ${volumeRatio.toFixed(2)}x rata-rata | Net Pressure ${micro.netTickPressure >= 0 ? '+' : ''}${micro.netTickPressure.toFixed(2)}`
+      : `Tick Velocity ${micro.velocityRatio.toFixed(2)}x | Net Pressure ${micro.netTickPressure >= 0 ? '+' : ''}${micro.netTickPressure.toFixed(2)}`,
   ];
 
   return {
@@ -592,9 +613,13 @@ export function evaluatePostNewsContinuation(params: {
   vwapContext: IntradayVwapContext;
   tickMicrostructure: TickMicrostructureSnapshot;
   maxSpreadPoints: number;
+  pointSize?: number;
+  digits?: number;
   nowMs: number;
 }): PostNewsContinuationResult {
   const cfg = STRATEGY_CONFIG.newsGuard;
+  const pointSize = params.pointSize ?? STANDARD_XAU_POINT_SIZE;
+  const digits = params.digits ?? 2;
   const event = params.activePostNewsEvents[params.activePostNewsEvents.length - 1];
 
   const baseEmpty = (rejectReason: string | null): PostNewsContinuationResult => ({
@@ -623,21 +648,22 @@ export function evaluatePostNewsContinuation(params: {
 
   // 1. Spread normalization check (<= maxSpreadPoints AND <= 1.5x 15m median spread)
   const micro = params.tickMicrostructure;
+  const standardSpreadPoints = normalizeSpreadToStandardPoints(params.tick.spreadPoints, pointSize);
   const dynamicSpreadLimit =
     micro.medianSpreadPoints > 0 && micro.sampleCount >= 3
       ? roundPrice(micro.medianSpreadPoints * cfg.postNewsMaxMedianSpreadRatio, 1)
       : params.maxSpreadPoints;
-  const exceedsMax = params.tick.spreadPoints > params.maxSpreadPoints;
+  const exceedsMax = standardSpreadPoints > params.maxSpreadPoints;
   const exceedsMedianRatio =
     micro.sampleCount >= 3 &&
     micro.medianSpreadPoints > 0 &&
-    params.tick.spreadPoints > dynamicSpreadLimit;
+    standardSpreadPoints > dynamicSpreadLimit;
 
   if (exceedsMax || exceedsMedianRatio || micro.isSpreadAnomaly) {
     const reason = exceedsMax
-      ? `Spread pasca-berita masih lebar (${params.tick.spreadPoints} > ${params.maxSpreadPoints} pts)`
+      ? `Spread pasca-berita masih lebar (${standardSpreadPoints} > ${params.maxSpreadPoints} pts)`
       : exceedsMedianRatio
-        ? `Spread pasca-berita ${params.tick.spreadPoints} pts > ${cfg.postNewsMaxMedianSpreadRatio}x median (${micro.medianSpreadPoints} pts)`
+        ? `Spread pasca-berita ${standardSpreadPoints} pts > ${cfg.postNewsMaxMedianSpreadRatio}x median (${micro.medianSpreadPoints} pts)`
         : micro.spreadAnomalyReason ?? 'Spread anomaly pasca-berita';
     return baseEmpty(reason);
   }
@@ -774,12 +800,14 @@ export function evaluatePostNewsContinuation(params: {
   const entry = matchedSide === 'BUY' ? params.tick.ask : params.tick.bid;
   const slDist = Math.max(STRATEGY_CONFIG.risk.slFallbackMinUsd, m5Atr14);
   const suggestedSlPrice =
-    matchedSide === 'BUY' ? roundPrice(entry - slDist, 2) : roundPrice(entry + slDist, 2);
+    matchedSide === 'BUY'
+      ? roundPrice(entry - slDist, digits)
+      : roundPrice(entry + slDist, digits);
 
   const reasons = [
     `⚡ POST-NEWS MOMENTUM pasca ${event.title} (${event.timeWib})`,
-    `Closed M5 menembus struktur pra-rilis (${brokenLevel.toFixed(2)}) | Body Efficiency ${(matchedEff * 100).toFixed(0)}%`,
-    `Spread normal (${params.tick.spreadPoints} pts <= ${dynamicSpreadLimit} pts) | Ekstensi aman ${extensionAtr.toFixed(2)}x H1 ATR (<= ${cfg.postNewsMaxH1AtrExtension}x)`,
+    `Closed M5 menembus struktur pra-rilis (${brokenLevel.toFixed(digits)}) | Body Efficiency ${(matchedEff * 100).toFixed(0)}%`,
+    `Spread normal (${standardSpreadPoints} pts <= ${dynamicSpreadLimit} pts) | Ekstensi aman ${extensionAtr.toFixed(2)}x H1 ATR (<= ${cfg.postNewsMaxH1AtrExtension}x)`,
   ];
 
   return {

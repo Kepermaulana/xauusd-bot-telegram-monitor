@@ -1,7 +1,41 @@
 import { getWibDateParts } from './time.js';
 
-export const DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS = 2; // FBS MT5 Server GMT+2
+export const DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS = 2; // FBS MT5 Server GMT+2 (winter) / GMT+3 (DST)
 export const WIB_UTC_OFFSET_HOURS = 7;
+
+const MT5_OFFSET_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Europe/Athens',
+  timeZoneName: 'shortOffset',
+});
+
+/**
+ * Resolves FBS/MT5 server UTC offset dynamically (GMT+2 winter / GMT+3 EEST DST)
+ * unless an explicit offset is provided.
+ */
+export function getMt5ServerUtcOffsetHours(
+  dateInput: Date | number = new Date(),
+  explicitOffsetHours?: number
+): number {
+  if (explicitOffsetHours !== undefined && Number.isFinite(explicitOffsetHours)) {
+    return explicitOffsetHours;
+  }
+  try {
+    const date = typeof dateInput === 'number' ? new Date(dateInput) : dateInput;
+    const formatted = MT5_OFFSET_FORMATTER.format(date);
+    const match = /GMT([+-]\d{1,2})(?::(\d{2}))?/i.exec(formatted);
+    if (match) {
+      const hours = Number(match[1]);
+      const mins = Number(match[2] ?? '0');
+      const signed = hours >= 0 ? hours + mins / 60 : hours - mins / 60;
+      if (Number.isFinite(signed)) {
+        return signed;
+      }
+    }
+  } catch {
+    // Fallback to winter GMT+2
+  }
+  return DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS;
+}
 
 export interface Mt5ServerClockParts {
   dateKey: string;
@@ -28,14 +62,15 @@ function formatClockHHMM(totalMinutes: number): string {
 }
 
 /**
- * Extracts MT5 Server (GMT+2 default) date & clock components from Date or epoch ms.
+ * Extracts MT5 Server (DST-aware GMT+2/+3 default) date & clock components from Date or epoch ms.
  */
 export function getMt5ServerClockParts(
   dateInput: Date | number = new Date(),
-  mt5UtcOffsetHours: number = DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS
+  mt5UtcOffsetHours?: number
 ): Mt5ServerClockParts {
   const epochMs = typeof dateInput === 'number' ? dateInput : dateInput.getTime();
-  const shifted = new Date(epochMs + mt5UtcOffsetHours * 3600_000);
+  const effectiveOffset = getMt5ServerUtcOffsetHours(epochMs, mt5UtcOffsetHours);
+  const shifted = new Date(epochMs + effectiveOffset * 3600_000);
   const yyyy = String(shifted.getUTCFullYear()).padStart(4, '0');
   const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(shifted.getUTCDate()).padStart(2, '0');
@@ -58,7 +93,7 @@ export function getMt5ServerClockParts(
  */
 export function formatDualWibMt5Clock(
   dateInput: Date | number = new Date(),
-  mt5UtcOffsetHours: number = DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS
+  mt5UtcOffsetHours?: number
 ): string {
   const wib = getWibDateParts(dateInput);
   const mt5 = getMt5ServerClockParts(dateInput, mt5UtcOffsetHours);
@@ -70,7 +105,7 @@ export function formatDualWibMt5Clock(
  */
 export function formatDualWibMt5Timestamp(
   dateInput: Date | number = new Date(),
-  mt5UtcOffsetHours: number = DEFAULT_MT5_SERVER_UTC_OFFSET_HOURS
+  mt5UtcOffsetHours?: number
 ): string {
   const wib = getWibDateParts(dateInput);
   const mt5 = getMt5ServerClockParts(dateInput, mt5UtcOffsetHours);

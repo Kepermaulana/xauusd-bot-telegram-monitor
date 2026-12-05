@@ -8,7 +8,7 @@ import { DecisionValidationResult, DecisionValidator } from '../engine/decisionV
 import { EconomicCalendarService } from '../engine/economicCalendar.js';
 import { evaluateFundamental } from '../engine/fundamentalAnalyzer.js';
 import { analyzeForensicWindow } from '../engine/forensicAnalyzer.js';
-import { buildLiveAdvisory, buildMarketOverview, LiveAdvisory } from '../engine/liveAdvisory.js';
+import { buildLiveAdvisoryFromValidation, buildMarketOverview, LiveAdvisory } from '../engine/liveAdvisory.js';
 import { FedStance, MacroContextStore, SafeHavenRisk } from '../engine/macroContextStore.js';
 import { calculateLotSize } from '../engine/RiskCalculator.js';
 import { evaluateTradingSession } from '../engine/sessionFilter.js';
@@ -19,11 +19,19 @@ import {
 } from '../engine/sessionReminder.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
 import { SignalDispatcher, TradeSignal } from '../engine/TradeSignal.js';
+import { detectH4H1SupportResistance } from '../indicators/srDetector.js';
 import { calculateATR, detectSupportResistance, getLatestDefined } from '../indicators/technical.js';
 import { computeIntradayVwapContext } from '../indicators/vwapCalculator.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import { FeedHealthMonitor, isGoldMarketClosedWib } from '../providers/feedHealthMonitor.js';
-import { IMarketDataProvider, MarketTick, Timeframe } from '../providers/IMarketDataProvider.js';
+import {
+  getClosedCandlesForTimeframe,
+  IMarketDataProvider,
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  TIMEFRAME_MS,
+  Timeframe,
+} from '../providers/IMarketDataProvider.js';
 import { BoundedTaskQueue } from '../queue/BoundedTaskQueue.js';
 import { MarketSnapshotService } from '../services/MarketSnapshotService.js';
 import type { PreNewsSignalRecord, SqliteStateStore } from '../storage/SqliteStateStore.js';
@@ -105,6 +113,7 @@ export class TelegramTradingBot {
   private liveMessageId: number | null = null;
   private lastLiveUpdateMs = 0;
   private lastLiveText = '';
+  private lastLiveSignature = '';
   private rateLimitUntilMs = 0;
 
   constructor(params: {
@@ -396,6 +405,13 @@ export class TelegramTradingBot {
     );
   }
 
+  private buildLiveContentSignature(html: string): string {
+    return html
+      .replace(/\|\s*Update:\s*[^|\n]+\(\d+\s*detik lalu\)/g, '| Update: FIXED')
+      .replace(/^🕒 Update terakhir:.*$/gm, '')
+      .trim();
+  }
+
   public async syncLiveMonitor(advisory: LiveAdvisory, forceNewMessage = false): Promise<void> {
     if (!this.liveMonitorEnabled && !forceNewMessage) {
       return;
@@ -412,13 +428,20 @@ export class TelegramTradingBot {
     }
 
     const updateEverySec = Math.max(1, Math.round(this.config.liveUpdateIntervalMs / 1000));
+    const feedSnapshot = this.feedMonitor.getSnapshot();
+    const tickRefMs = feedSnapshot.lastTickAtMs ?? nowMs;
     const text = formatLiveMonitorMessage(
       advisory,
       updateEverySec,
-      this.feedMonitor.getSnapshot(),
-      Date.now()
+      feedSnapshot,
+      tickRefMs
     );
-    if (!forceNewMessage && this.liveMessageId !== null && text === this.lastLiveText) {
+    const signature = this.buildLiveContentSignature(text);
+    if (
+      !forceNewMessage &&
+      this.liveMessageId !== null &&
+      (text === this.lastLiveText || signature === this.lastLiveSignature)
+    ) {
       return;
     }
 
@@ -443,16 +466,48 @@ export class TelegramTradingBot {
         );
       }
       this.lastLiveText = text;
+      this.lastLiveSignature = signature;
       this.lastLiveUpdateMs = nowMs;
       this.persistRuntimeState();
     } catch (error) {
       const msg = getErrorMessage(error);
-      if (msg.includes('message is not modified')) {
+      const lower = msg.toLowerCase();
+      if (lower.includes('message is not modified')) {
+        this.lastLiveText = text;
+        this.lastLiveSignature = signature;
         return;
       }
-      if (msg.includes('message to edit not found')) {
+      if (
+        lower.includes('message to edit not found') ||
+        lower.includes("message can't be edited") ||
+        lower.includes('message is too old') ||
+        lower.includes('message_id_invalid')
+      ) {
+        logger.warn('Live Monitor message tidak dapat diedit (48 jam / terhapus), kirim pesan baru', {
+          oldMessageId: this.liveMessageId,
+          error: msg,
+        });
         this.liveMessageId = null;
+        this.lastLiveText = '';
+        this.lastLiveSignature = '';
         this.persistRuntimeState();
+        if (!forceNewMessage && Date.now() >= this.rateLimitUntilMs && !this.rateLimiter.isRateLimited()) {
+          try {
+            const resent = await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
+              parse_mode: 'HTML',
+              reply_markup: kb,
+            });
+            this.liveMessageId = resent.message_id;
+            this.lastLiveText = text;
+            this.lastLiveSignature = signature;
+            this.lastLiveUpdateMs = nowMs;
+            this.persistRuntimeState();
+          } catch (resendError) {
+            logger.warn('Gagal mengirim pesan pengganti Live Monitor', {
+              error: getErrorMessage(resendError),
+            });
+          }
+        }
         return;
       }
       const retryMatch = /retry after (\d+)/i.exec(msg);
@@ -745,7 +800,8 @@ export class TelegramTradingBot {
       return;
     }
 
-    const m15 = await this.provider.getCandles('M15', 80);
+    const rawM15 = await this.provider.getCandles('M15', 80);
+    const m15 = getClosedCandlesForTimeframe(rawM15, TIMEFRAME_MS.M15, Date.now());
     const atr =
       getLatestDefined(calculateATR(m15, STRATEGY_CONFIG.indicators.atrPeriod)) ??
       STRATEGY_CONFIG.risk.slFallbackMinUsd;
@@ -930,38 +986,29 @@ export class TelegramTradingBot {
 
   private async triggerFreshLiveMessage(): Promise<void> {
     try {
-      const snap = await this.snapshotService.fetchLiveMonitorSnapshot();
-      const nowMs = Date.now();
-      const [liveCalendar, liveDxy] = await Promise.all([
-        this.calendarService.checkCalendar(nowMs).catch(() => undefined),
-        this.dxyProvider.getDxySnapshot().catch(() => undefined),
-      ]);
-      const advisory = buildLiveAdvisory({
+      const snap = await this.snapshotService.fetchFullAnalysisSnapshot();
+      const validation = await this.decisionValidator.validate({
+        symbol: snap.spec.symbol,
         tick: snap.tick,
-        m15Candles: snap.m15,
-        h1Candles: snap.h1,
+        d1Candles: snap.d1,
         h4Candles: snap.h4,
+        h1Candles: snap.h1,
+        m15Candles: snap.m15,
+        m5Candles: snap.m5,
         equityUsd: snap.equityUsd,
         riskPercent: this.config.defaultRiskPercent,
         pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
         maxSpreadPoints: this.config.maxSpreadPoints,
         contractSize: snap.spec.contractSize,
         minLot: snap.spec.minVolume,
         maxLot: snap.spec.maxVolume,
         lotStep: snap.spec.volumeStep,
-        quantContext: {
-          m5Candles: snap.m5,
-          d1Candles: snap.d1,
-          calendar: liveCalendar,
-          fundamental: liveDxy
-            ? evaluateFundamental(liveDxy, this.macroStore.getState())
-            : undefined,
-          tickMicrostructure: this.snapshotService.getTickMicrostructureSnapshot(
-            snap.tick.spreadPoints,
-            nowMs
-          ),
-          nowMs,
-        },
+      });
+      const advisory = buildLiveAdvisoryFromValidation(validation, {
+        m15Candles: snap.m15,
+        pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
       });
       await this.syncLiveMonitor(advisory, true);
     } catch (error) {
@@ -983,6 +1030,7 @@ export class TelegramTradingBot {
         equityUsd: snap.equityUsd,
         riskPercent: this.config.defaultRiskPercent,
         pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
         maxSpreadPoints: this.config.maxSpreadPoints,
         contractSize: snap.spec.contractSize,
         minLot: snap.spec.minVolume,
@@ -1081,12 +1129,19 @@ export class TelegramTradingBot {
     try {
       const { tick, m15, h1, h4, d1, tickMicrostructure } =
         await this.snapshotService.fetchPriceSnapshot();
-      const overview = buildMarketOverview(tick, m15, h1, h4);
+      const spec = this.snapshotService.getBrokerSpec();
+      const overview = buildMarketOverview(tick, m15, h1, h4, {
+        nowMs: tick.timestampMs,
+        digits: spec.digits,
+        pointSize: spec.pointSize,
+      });
       const session = evaluateTradingSession(tick.timestampMs);
       const vwapContext = computeIntradayVwapContext({
         m15Candles: m15,
         d1Candles: d1,
         currentPrice: tick.bid,
+        nowMs: tick.timestampMs,
+        digits: spec.digits,
       });
       await ctx.reply(
         formatPriceMessage(overview, this.feedMonitor.getSnapshot(), tick.timestampMs, {
@@ -1108,19 +1163,128 @@ export class TelegramTradingBot {
   private async handleChart(ctx: Context, timeframe: Timeframe): Promise<void> {
     try {
       const { tick, candles, spec } = await this.snapshotService.fetchChartSnapshot(timeframe);
-      const sr = detectSupportResistance(candles);
+      const [h4Raw, h1Raw, m15Raw, d1Raw, m5Raw, account] = await Promise.all([
+        timeframe === 'H4'
+          ? Promise.resolve(candles)
+          : this.provider.getCandles('H4', 220).catch(() => []),
+        timeframe === 'H1'
+          ? Promise.resolve(candles)
+          : this.provider.getCandles('H1', 220).catch(() => []),
+        timeframe === 'M15'
+          ? Promise.resolve(candles)
+          : this.provider.getCandles('M15', 220).catch(() => []),
+        this.provider.getCandles('D1', 60).catch(() => []),
+        this.provider.getCandles('M5', 120).catch(() => []),
+        this.provider.getAccountInfo().catch(() => null),
+      ]);
+
+      const closedH4 = getClosedCandlesForTimeframe(h4Raw, TIMEFRAME_MS.H4, tick.timestampMs);
+      const closedH1 = getClosedCandlesForTimeframe(h1Raw, TIMEFRAME_MS.H1, tick.timestampMs);
+      const closedTf = getClosedCandlesForTimeframe(candles, TIMEFRAME_MS[timeframe], tick.timestampMs);
+      const tfForSr = closedTf.length > 0 ? closedTf : candles;
+      const equityUsd = account && account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
+
+      const validation =
+        d1Raw.length >= 20 && h4Raw.length >= 20 && h1Raw.length >= 20 && m15Raw.length >= 20
+          ? await this.decisionValidator
+              .validate({
+                symbol: spec.symbol,
+                tick,
+                d1Candles: d1Raw,
+                h4Candles: h4Raw,
+                h1Candles: h1Raw,
+                m15Candles: m15Raw,
+                m5Candles: m5Raw,
+                equityUsd,
+                riskPercent: this.config.defaultRiskPercent,
+                pointSize: spec.pointSize,
+                digits: spec.digits,
+                maxSpreadPoints: this.config.maxSpreadPoints,
+                contractSize: spec.contractSize,
+                minLot: spec.minVolume,
+                maxLot: spec.maxVolume,
+                lotStep: spec.volumeStep,
+                nowMs: tick.timestampMs,
+              })
+              .catch(() => null)
+          : null;
+
+      let nearestSupport = validation?.technical.sr.nearestSupport;
+      let nearestResistance = validation?.technical.sr.nearestResistance;
+      if (nearestSupport === undefined && nearestResistance === undefined) {
+        if (closedH4.length > 0 || closedH1.length > 0) {
+          const atr =
+            getLatestDefined(calculateATR(tfForSr, STRATEGY_CONFIG.indicators.atrPeriod)) ?? 2.5;
+          const h4h1Sr = detectH4H1SupportResistance({
+            h4Candles: closedH4,
+            h1Candles: closedH1,
+            referencePrice: tick.bid,
+            atr14: atr,
+          });
+          const tfFallback =
+            h4h1Sr.supports.length === 0 && h4h1Sr.resistances.length === 0
+              ? detectSupportResistance(tfForSr)
+              : null;
+          nearestSupport = h4h1Sr.nearestSupport ?? tfFallback?.nearestSupport ?? null;
+          nearestResistance = h4h1Sr.nearestResistance ?? tfFallback?.nearestResistance ?? null;
+        } else {
+          const tfSr = detectSupportResistance(tfForSr);
+          nearestSupport = tfSr.nearestSupport;
+          nearestResistance = tfSr.nearestResistance;
+        }
+      }
+
+      const tradeLevels =
+        validation && (validation.decision === 'BUY' || validation.decision === 'SELL') && validation.signal
+          ? {
+              side: validation.signal.side,
+              entry: validation.signal.entry,
+              stopLoss: validation.signal.stopLoss,
+              takeProfit1: validation.signal.takeProfit1,
+            }
+          : validation && validation.decision === 'WAIT_RETEST' && validation.retestPlan
+            ? {
+                side: validation.retestPlan.side,
+                entry: validation.retestPlan.idealEntry,
+                stopLoss: validation.retestPlan.stopLoss,
+                takeProfit1: validation.retestPlan.takeProfit1,
+              }
+            : null;
+
       const pngBuffer = await this.chartService.renderCandlestickPng({
         symbol: spec.symbol,
         timeframe,
         candles,
+        h4Candles: h4Raw,
+        h1Candles: h1Raw,
+        nowMs: tick.timestampMs,
+        digits: spec.digits,
+        referencePrice: tick.bid,
+        nearestSupport,
+        nearestResistance,
+        tradeLevels,
       });
 
+      const digits = spec.digits;
+      const stdSpread = normalizeSpreadToStandardPoints(tick.spreadPoints, spec.pointSize);
       const badge = formatFeedBadgeLine(this.feedMonitor.getSnapshot(), tick.timestampMs);
+      const supText =
+        nearestSupport !== null && nearestSupport !== undefined
+          ? nearestSupport.toFixed(digits)
+          : 'N/A';
+      const resText =
+        nearestResistance !== null && nearestResistance !== undefined
+          ? nearestResistance.toFixed(digits)
+          : 'N/A';
+      const setupLine = tradeLevels
+        ? `• Setup ${validation?.decisionLabel ?? tradeLevels.side}: Entry <code>${tradeLevels.entry.toFixed(digits)}</code> | SL <code>${tradeLevels.stopLoss.toFixed(digits)}</code> | TP1 <code>${tradeLevels.takeProfit1.toFixed(digits)}</code>`
+        : null;
       const caption = [
         `<b>📈 Chart XAU/USD (${spec.symbol}) — ${timeframe}</b>`,
         ...(badge ? [badge] : []),
-        `• Bid / Ask: <b>${tick.bid.toFixed(2)}</b> / <b>${tick.ask.toFixed(2)}</b> (Spread ${tick.spreadPoints} pts)`,
-        `• Support / Resistance: <code>${sr.nearestSupport ?? 'N/A'}</code> / <code>${sr.nearestResistance ?? 'N/A'}</code>`,
+        `• Bid / Ask: <b>${tick.bid.toFixed(digits)}</b> / <b>${tick.ask.toFixed(digits)}</b> (Spread ${stdSpread} pts)`,
+        `• Support / Resistance (H4/H1): <code>${supText}</code> / <code>${resText}</code>`,
+        ...(setupLine ? [setupLine] : []),
         `🕒 ${formatWibTimestamp(tick.timestampMs)}`,
       ].join('\n');
 

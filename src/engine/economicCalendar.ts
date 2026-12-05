@@ -222,6 +222,26 @@ export function parseCalendarFeedItems(items: RemoteCalendarItem[]): EconomicEve
   return parsed.sort((a, b) => a.timeMs - b.timeMs);
 }
 
+function getEventDisplayPriority(title: string): number {
+  const t = title.toLowerCase();
+  if (/non-farm|nonfarm|\bnfp\b|payroll/.test(t)) return 100;
+  if (/\bfomc\b|federal funds|fed chair|powell/.test(t)) return 95;
+  if (/\bcpi\b|consumer price/.test(t)) return 90;
+  if (/core pce|pce price/.test(t)) return 85;
+  if (/\bgdp\b|gross domestic/.test(t)) return 80;
+  if (/retail sales/.test(t)) return 75;
+  if (/\bppi\b|producer price/.test(t)) return 70;
+  if (/jobless claims|unemployment/.test(t)) return 65;
+  return 10;
+}
+
+function compareEventsByTimeAndPriority(a: EconomicEvent, b: EconomicEvent): number {
+  if (a.timeMs !== b.timeMs) {
+    return a.timeMs - b.timeMs;
+  }
+  return getEventDisplayPriority(b.title) - getEventDisplayPriority(a.title);
+}
+
 /**
  * Evaluates Hybrid Tier-1 (4-Phase Asymmetric News Guard) & Tier-2 (Compact News Guard):
  * - TIER1_HIGH:
@@ -277,7 +297,7 @@ export function evaluateBlackoutWindow(
       effectiveTier: resolveEventTier(e),
     }))
     .filter((e) => e.effectiveTier !== 'NONE')
-    .sort((a, b) => a.timeMs - b.timeMs);
+    .sort(compareEventsByTimeAndPriority);
 
   const tier1Events = normalizedEvents.filter((e) => e.effectiveTier === 'TIER1_HIGH');
   const tier2Events = normalizedEvents.filter((e) => e.effectiveTier === 'TIER2_MODERATE');
@@ -291,7 +311,7 @@ export function evaluateBlackoutWindow(
   const activeBlackoutEvents = [
     ...tier1Events.filter((e) => nowMs >= e.timeMs - preMs && nowMs <= e.timeMs + postMs),
     ...tier2Events.filter((e) => nowMs >= e.timeMs - tier2PreMs && nowMs <= e.timeMs + tier2PostMs),
-  ].sort((a, b) => a.timeMs - b.timeMs);
+  ].sort(compareEventsByTimeAndPriority);
 
   const activePreNewsCutoffEvents =
     activeBlackoutEvents.length === 0

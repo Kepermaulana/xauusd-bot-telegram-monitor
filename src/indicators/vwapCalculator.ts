@@ -1,7 +1,13 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { SignalSide } from '../engine/TradeSignal.js';
-import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  Candle,
+  getClosedCandlesForTimeframe,
+  roundPrice,
+  TIMEFRAME_MS,
+} from '../providers/IMarketDataProvider.js';
 import { WIB_TIMEZONE } from '../utils/time.js';
+import { getMt5ServerClockParts } from '../utils/timeNormalizer.js';
 
 export interface IntradayVwapContext {
   vwap: number | null;
@@ -21,13 +27,6 @@ export interface VwapLocationEvaluation {
   reason: string | null;
 }
 
-const WIB_DAY_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: WIB_TIMEZONE,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
-
 const WIB_HOUR_FORMATTER = new Intl.DateTimeFormat('en-GB', {
   timeZone: WIB_TIMEZONE,
   hour: '2-digit',
@@ -35,11 +34,13 @@ const WIB_HOUR_FORMATTER = new Intl.DateTimeFormat('en-GB', {
 });
 
 /**
- * Trading day resets at 05:00 WIB (MT5 server midnight rollover).
+ * Trading day resets at MT5 server midnight (DST-aware: 05:00 WIB winter / 04:00 WIB summer).
  */
-export function getServerTradingDayKey(timeMs: number): string {
-  const shiftedMs = timeMs - 5 * 60 * 60 * 1000;
-  return WIB_DAY_FORMATTER.format(new Date(shiftedMs));
+export function getServerTradingDayKey(
+  timeMs: number,
+  mt5UtcOffsetHours?: number
+): string {
+  return getMt5ServerClockParts(timeMs, mt5UtcOffsetHours).dateKey;
 }
 
 function getWibHour(timeMs: number): number {
@@ -48,25 +49,43 @@ function getWibHour(timeMs: number): number {
 }
 
 /**
- * Computes intraday session VWAP from current trading-day M15 candles,
+ * Computes intraday session VWAP from current trading-day closed M15 candles,
  * plus Previous Day High/Low (PDH/PDL) and Asian Session High/Low (06:00-13:59 WIB).
  */
 export function computeIntradayVwapContext(params: {
   m15Candles: Candle[];
   d1Candles?: Candle[];
   currentPrice: number;
+  nowMs?: number;
+  digits?: number;
+  mt5UtcOffsetHours?: number;
 }): IntradayVwapContext {
-  const closedM15 =
-    params.m15Candles.length > 1 ? params.m15Candles.slice(0, -1) : params.m15Candles;
+  const digits = params.digits ?? 2;
+  const closedM15 = getClosedCandlesForTimeframe(
+    params.m15Candles,
+    TIMEFRAME_MS.M15,
+    params.nowMs
+  );
 
   let vwap: number | null = null;
   let asianHigh: number | null = null;
   let asianLow: number | null = null;
   let candlesUsedForVwap = 0;
 
-  if (closedM15.length > 0) {
-    const latestDayKey = getServerTradingDayKey(closedM15[closedM15.length - 1].timeMs);
-    const todayM15 = closedM15.filter((c) => getServerTradingDayKey(c.timeMs) === latestDayKey);
+  const latestDayKey =
+    params.nowMs !== undefined
+      ? getServerTradingDayKey(params.nowMs, params.mt5UtcOffsetHours)
+      : closedM15.length > 0
+        ? getServerTradingDayKey(
+            closedM15[closedM15.length - 1].timeMs,
+            params.mt5UtcOffsetHours
+          )
+        : null;
+
+  if (closedM15.length > 0 && latestDayKey !== null) {
+    const todayM15 = closedM15.filter(
+      (c) => getServerTradingDayKey(c.timeMs, params.mt5UtcOffsetHours) === latestDayKey
+    );
 
     let pvSum = 0;
     let volSum = 0;
@@ -84,7 +103,7 @@ export function computeIntradayVwapContext(params: {
     }
 
     if (volSum > 0) {
-      vwap = roundPrice(pvSum / volSum, 2);
+      vwap = roundPrice(pvSum / volSum, digits);
       candlesUsedForVwap = todayM15.length;
     }
   }
@@ -92,28 +111,52 @@ export function computeIntradayVwapContext(params: {
   let pdh: number | null = null;
   let pdl: number | null = null;
 
-  if (params.d1Candles && params.d1Candles.length >= 2) {
-    // Exclude currently forming D1 bar; take last completed daily bar
-    const prevDay = params.d1Candles[params.d1Candles.length - 2];
-    pdh = roundPrice(prevDay.high, 2);
-    pdl = roundPrice(prevDay.low, 2);
-  } else if (closedM15.length > 0) {
-    const latestDayKey = getServerTradingDayKey(closedM15[closedM15.length - 1].timeMs);
+  if (params.d1Candles && params.d1Candles.length > 0) {
+    const sortedD1 = [...params.d1Candles].sort((a, b) => a.timeMs - b.timeMs);
+    const closedD1 =
+      params.nowMs !== undefined
+        ? getClosedCandlesForTimeframe(sortedD1, TIMEFRAME_MS.D1, params.nowMs)
+        : sortedD1;
+
+    let prevDay: Candle | undefined;
+    if (latestDayKey !== null) {
+      for (let i = closedD1.length - 1; i >= 0; i -= 1) {
+        if (getServerTradingDayKey(closedD1[i].timeMs, params.mt5UtcOffsetHours) < latestDayKey) {
+          prevDay = closedD1[i];
+          break;
+        }
+      }
+    }
+
+    if (!prevDay && params.nowMs !== undefined && closedD1.length > 0) {
+      prevDay = closedD1[closedD1.length - 1];
+    } else if (!prevDay && sortedD1.length >= 2) {
+      prevDay = sortedD1[sortedD1.length - 2];
+    }
+
+    if (prevDay) {
+      pdh = roundPrice(prevDay.high, digits);
+      pdl = roundPrice(prevDay.low, digits);
+    }
+  } else if (closedM15.length > 0 && latestDayKey !== null) {
     const prevDayCandles = closedM15.filter(
-      (c) => getServerTradingDayKey(c.timeMs) !== latestDayKey
+      (c) => getServerTradingDayKey(c.timeMs, params.mt5UtcOffsetHours) < latestDayKey
     );
     if (prevDayCandles.length > 0) {
-      const prevDayKey = getServerTradingDayKey(prevDayCandles[prevDayCandles.length - 1].timeMs);
-      const exactPrevDay = prevDayCandles.filter(
-        (c) => getServerTradingDayKey(c.timeMs) === prevDayKey
+      const prevDayKey = getServerTradingDayKey(
+        prevDayCandles[prevDayCandles.length - 1].timeMs,
+        params.mt5UtcOffsetHours
       );
-      pdh = roundPrice(Math.max(...exactPrevDay.map((c) => c.high)), 2);
-      pdl = roundPrice(Math.min(...exactPrevDay.map((c) => c.low)), 2);
+      const exactPrevDay = prevDayCandles.filter(
+        (c) => getServerTradingDayKey(c.timeMs, params.mt5UtcOffsetHours) === prevDayKey
+      );
+      pdh = roundPrice(Math.max(...exactPrevDay.map((c) => c.high)), digits);
+      pdl = roundPrice(Math.min(...exactPrevDay.map((c) => c.low)), digits);
     }
   }
 
   const distanceFromVwapUsd =
-    vwap !== null ? roundPrice(params.currentPrice - vwap, 2) : null;
+    vwap !== null ? roundPrice(params.currentPrice - vwap, digits) : null;
   const pricePosition: 'ABOVE' | 'BELOW' | 'N/A' =
     vwap === null ? 'N/A' : params.currentPrice >= vwap ? 'ABOVE' : 'BELOW';
 
@@ -123,8 +166,8 @@ export function computeIntradayVwapContext(params: {
     pricePosition,
     pdh,
     pdl,
-    asianHigh: asianHigh !== null ? roundPrice(asianHigh, 2) : null,
-    asianLow: asianLow !== null ? roundPrice(asianLow, 2) : null,
+    asianHigh: asianHigh !== null ? roundPrice(asianHigh, digits) : null,
+    asianLow: asianLow !== null ? roundPrice(asianLow, digits) : null,
     candlesUsedForVwap,
   };
 }

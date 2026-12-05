@@ -24,7 +24,13 @@ import {
   FeedHealthSnapshot,
   isGoldMarketClosedWib,
 } from '../providers/feedHealthMonitor.js';
-import { AccountSnapshot, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  AccountSnapshot,
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+} from '../providers/IMarketDataProvider.js';
+import { deriveDigitsFromPoint } from '../providers/symbolResolver.js';
 import type { PreNewsSignalRecord } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp, getWibDateParts } from '../utils/time.js';
 import {
@@ -158,11 +164,12 @@ export function formatPriceMessage(
     quantLines.push(`• ${formatTickMicroLine(liveContext.tickMicrostructure)}`);
   }
 
+  const digits = overview.digits ?? 2;
   return [
     `<b>📊 LIVE MARKET — XAU/USD (${escapeHtml(overview.symbol)})</b>`,
     ...(badge ? [badge] : []),
     '',
-    `• Bid / Ask: <b>${overview.bid.toFixed(2)}</b> / <b>${overview.ask.toFixed(2)}</b>`,
+    `• Bid / Ask: <b>${overview.bid.toFixed(digits)}</b> / <b>${overview.ask.toFixed(digits)}</b>`,
     `• Spread: <b>${overview.spreadPoints} pts</b>`,
     `• Perubahan Hari Ini: <b>${dailyStr}</b>`,
     ...quantLines,
@@ -171,8 +178,8 @@ export function formatPriceMessage(
     `• Trend H1: <b>${overview.h1Trend}</b> (EMA 50 vs 200)`,
     `• RSI(14) M15: <b>${overview.m15Rsi14.toFixed(1)}</b>`,
     `• ATR(14) M15: <b>$${overview.m15Atr14.toFixed(2)}</b>`,
-    `• EMA 50 / 200 M15: <code>${overview.m15Ema50.toFixed(2)}</code> / <code>${overview.m15Ema200.toFixed(2)}</code>`,
-    `• Support / Resistance: <code>${overview.nearestSupport ?? 'N/A'}</code> / <code>${overview.nearestResistance ?? 'N/A'}</code>`,
+    `• EMA 50 / 200 M15: <code>${overview.m15Ema50.toFixed(digits)}</code> / <code>${overview.m15Ema200.toFixed(digits)}</code>`,
+    `• Support / Resistance: <code>${overview.nearestSupport !== null ? overview.nearestSupport.toFixed(digits) : 'N/A'}</code> / <code>${overview.nearestResistance !== null ? overview.nearestResistance.toFixed(digits) : 'N/A'}</code>`,
     '',
     `${biasEmoji} <b>Bias Singkat: ${overview.bias}</b>`,
     `🕒 ${escapeHtml(overview.timestampWib)}`,
@@ -211,11 +218,12 @@ export function formatLiveMonitorMessage(
                     : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
 
   const badge = formatFeedBadgeLine(feed, tickTimestampMs);
+  const digits = overview.digits ?? 2;
   const quantLines: string[] = [];
   if (advisory.quantMeta) {
     const qm = advisory.quantMeta;
     const vwapStr =
-      qm.vwapContext.vwap !== null ? qm.vwapContext.vwap.toFixed(2) : 'N/A';
+      qm.vwapContext.vwap !== null ? qm.vwapContext.vwap.toFixed(digits) : 'N/A';
     const vwapAtrStr =
       qm.overextension.vwapAtrDistance !== null
         ? ` (${qm.overextension.vwapAtrDistance >= 0 ? '+' : ''}${qm.overextension.vwapAtrDistance.toFixed(1)} ATR H1)`
@@ -235,6 +243,14 @@ export function formatLiveMonitorMessage(
       `🕒 Sesi: <b>${escapeHtml(qm.session.displayLabel)}</b> | News: <b>${newsTag}</b>`,
       `📐 VWAP: <code>${vwapStr}</code>${escapeHtml(vwapAtrStr)} | Guard: <b>${ovTag}</b>`
     );
+    if (qm.confluenceScore !== undefined && qm.strategyMode) {
+      quantLines.push(
+        `🎯 Mode: <b>${qm.strategyMode.toUpperCase()}</b> | Confluence Score: <b>${qm.confluenceScore}/100</b>`
+      );
+    }
+    if (qm.liquiditySweepDetail) {
+      quantLines.push(`🌊 Sweep: <i>${escapeHtml(qm.liquiditySweepDetail)}</i>`);
+    }
   }
 
   const lines = [
@@ -242,11 +258,11 @@ export function formatLiveMonitorMessage(
     `<code>[AUTO-UPDATE SETIAP ${updateEverySec} DETIK • READ-ONLY]</code>`,
     ...(badge ? [badge] : []),
     '',
-    `💵 Bid / Ask: <b>${overview.bid.toFixed(2)}</b> / <b>${overview.ask.toFixed(2)}</b>`,
+    `💵 Bid / Ask: <b>${overview.bid.toFixed(digits)}</b> / <b>${overview.ask.toFixed(digits)}</b>`,
     `📏 Spread: <b>${overview.spreadPoints} pts</b>  |  Harian: <b>${dailyStr}</b>`,
     `📈 Trend H4 / H1: <b>${overview.h4Trend}</b> / <b>${overview.h1Trend}</b>`,
     `📊 RSI(14): <b>${overview.m15Rsi14.toFixed(1)}</b>  |  ATR(14): <b>$${overview.m15Atr14.toFixed(2)}</b>`,
-    `🧱 S / R M15: <code>${overview.nearestSupport ?? 'N/A'}</code> / <code>${overview.nearestResistance ?? 'N/A'}</code>`,
+    `🧱 S / R (H4/H1): <code>${overview.nearestSupport !== null ? overview.nearestSupport.toFixed(digits) : 'N/A'}</code> / <code>${overview.nearestResistance !== null ? overview.nearestResistance.toFixed(digits) : 'N/A'}</code>`,
     ...quantLines,
     '',
     actionBadge,
@@ -258,10 +274,13 @@ export function formatLiveMonitorMessage(
     lines.push(
       '',
       '<b>🎯 Referensi Level Saat Ini:</b>',
-      `  • Entry: <code>${plan.entry.toFixed(2)}</code> | SL: <code>${plan.stopLoss.toFixed(2)}</code> (${plan.slPoints} pts)`,
-      `  • TP1: <code>${plan.takeProfit1.toFixed(2)}</code> | TP2: <code>${plan.takeProfit2.toFixed(2)}</code>`,
+      `  • Entry: <code>${plan.entry.toFixed(digits)}</code> | SL: <code>${plan.stopLoss.toFixed(digits)}</code> (${plan.slPoints} pts)`,
+      `  • TP1: <code>${plan.takeProfit1.toFixed(digits)}</code> | TP2: <code>${plan.takeProfit2.toFixed(digits)}</code>`,
       `  • Lot Saran: <code>${plan.recommendedLot.toFixed(2)} lot</code> (RRR 1:${plan.rrr.toFixed(1)})`
     );
+    if (advisory.minLotWarning) {
+      lines.push(`  • ${escapeHtml(advisory.minLotWarning)}`);
+    }
   }
 
   lines.push('', `🕒 Update terakhir: ${escapeHtml(overview.timestampWib)}`);
@@ -278,10 +297,12 @@ export function formatSignalMessage(
       ? '🟢 <b>REKOMENDASI BUY — XAU/USD</b>'
       : '🔴 <b>REKOMENDASI SELL — XAU/USD</b>';
 
+  const digits = deriveDigitsFromPoint(pointSize);
   const slDiff = Math.abs(signal.entry - signal.stopLoss);
   const slPoints = pointSize > 0 ? Math.round(slDiff / pointSize) : 0;
   const tp1Diff = Math.abs(signal.takeProfit1 - signal.entry);
   const tp2Diff = Math.abs(signal.takeProfit2 - signal.entry);
+  const tp2Ratio = slDiff > 0 ? roundPrice(tp2Diff / slDiff, 1) : 3.0;
 
   const reasonLines = signal.reasons.map((r) => `  • ${escapeHtml(r)}`).join('\n');
   const badge = formatFeedBadgeLine(feed);
@@ -292,11 +313,11 @@ export function formatSignalMessage(
     ...(badge ? [badge] : []),
     '',
     `• Timeframe: <b>${signal.timeframe}</b> (Closed Candle Confluence)`,
-    `• Entry: <b>${signal.entry.toFixed(2)}</b>`,
-    `• Stop Loss (SL): <b>${signal.stopLoss.toFixed(2)}</b> (-$${roundPrice(slDiff, 2).toFixed(2)} / ${slPoints} pts)`,
-    `• Take Profit 1 (TP1): <b>${signal.takeProfit1.toFixed(2)}</b> (+$${roundPrice(tp1Diff, 2).toFixed(2)})`,
-    `• Take Profit 2 (TP2): <b>${signal.takeProfit2.toFixed(2)}</b> (+$${roundPrice(tp2Diff, 2).toFixed(2)})`,
-    `• RRR: <b>1 : ${signal.rrr.toFixed(1)}</b> (TP2 1:2.5)`,
+    `• Entry: <b>${signal.entry.toFixed(digits)}</b>`,
+    `• Stop Loss (SL): <b>${signal.stopLoss.toFixed(digits)}</b> (-$${roundPrice(slDiff, 2).toFixed(2)} / ${slPoints} pts)`,
+    `• Take Profit 1 (TP1): <b>${signal.takeProfit1.toFixed(digits)}</b> (+$${roundPrice(tp1Diff, 2).toFixed(2)})`,
+    `• Take Profit 2 (TP2): <b>${signal.takeProfit2.toFixed(digits)}</b> (+$${roundPrice(tp2Diff, 2).toFixed(2)})`,
+    `• RRR: <b>1 : ${signal.rrr.toFixed(1)}</b> (TP2 1:${tp2Ratio.toFixed(1)})`,
     `• Rekomendasi Lot: <b>${signal.recommendedLot.toFixed(2)} lot</b>`,
     `• Spread Saat Ini: <b>${signal.spread} pts</b>`,
     '',
@@ -354,6 +375,11 @@ export function formatRiskMessage(
     `• Contract Size: <b>${contractSize} oz / 1.00 lot</b>`,
     '',
     `✅ <b>Rekomendasi Lot: ${calc.recommendedLot.toFixed(2)} lot</b>`,
+    ...(calc.minLotClamped && calc.actualRiskPercent !== undefined
+      ? [
+          `⚠️ <i>Lot disesuaikan ke batas minimum broker; risiko aktual ~<b>${calc.actualRiskPercent.toFixed(2)}%</b> ($${(calc.actualRiskUsd ?? calc.riskUsd).toFixed(2)}) melebihi target ${riskPercent.toFixed(2)}%.</i>`,
+        ]
+      : []),
   ].join('\n');
 }
 
@@ -443,6 +469,7 @@ function formatDiagnostic4GatesLines(
     : `• Liquidity Sweep: Tidak ada`;
 
   // 4. Risk & Spread
+  const stdSpreadPoints = normalizeSpreadToStandardPoints(result.tick.spreadPoints, pointSize);
   const rrrStr = result.risk ? `1:${result.risk.rrr.toFixed(2)}` : 'N/A';
   const minRrrLabel = result.strategyMode === 'strict' ? 'Min 1:2.0' : 'Min 1:2.0 / 1:1.5';
 
@@ -460,7 +487,7 @@ function formatDiagnostic4GatesLines(
     `   • Pola Candle: <b>${escapeHtml(candleDesc)}</b> | RSI(14): <b>${result.technical.m15Rsi14.toFixed(1)}</b>`,
     `   • Impulse / BoS: ${escapeHtml(impulseOrBos)} | ${sweepLine}`,
     `   • ${formatTickMicroLine(result.tickMicrostructure)}`,
-    `${icon(result.gate4Risk.passed)} <b>4. Risk &amp; Spread:</b> Spread <b>${result.tick.spreadPoints} pts</b> (Max ${maxSpreadPoints}, Median ${result.tickMicrostructure.medianSpreadPoints} pts) | Estimasi RRR: <b>${rrrStr}</b> (${minRrrLabel})`,
+    `${icon(result.gate4Risk.passed)} <b>4. Risk &amp; Spread:</b> Spread <b>${stdSpreadPoints} pts</b> (Max ${maxSpreadPoints}, Median ${result.tickMicrostructure.medianSpreadPoints} pts) | Estimasi RRR: <b>${rrrStr}</b> (${minRrrLabel})`,
   ];
 }
 
@@ -509,6 +536,8 @@ export function format3StageSignalNotification(
                 : '🟠';
   const header = `${verdictEmoji} <b>${result.decisionLabel} — XAU/USD</b>`;
 
+  const digits = deriveDigitsFromPoint(pointSize);
+  const stdSpreadPoints = normalizeSpreadToStandardPoints(result.tick.spreadPoints, pointSize);
   const risk = result.risk;
   const entry = risk?.entry ?? (side === 'BUY' ? result.tick.ask : result.tick.bid);
   const stopLoss = risk?.stopLoss ?? entry;
@@ -590,12 +619,12 @@ export function format3StageSignalNotification(
     `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
     '',
     '<b>Rencana Eksekusi Manual:</b>',
-    `• Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
-    `• Entry: <b>${entry.toFixed(2)}</b>`,
-    `• Stop Loss (SL): <b>${stopLoss.toFixed(2)}</b> (-$${slDiff.toFixed(2)} / ${slPoints} pts)`,
-    `• Take Profit 1 (1:${rrr.toFixed(1)}): <b>${tp1.toFixed(2)}</b> (+$${tp1Diff.toFixed(2)})`,
-    `• Take Profit 2 (1:3.0): <b>${tp2.toFixed(2)}</b> (+$${tp2Diff.toFixed(2)})`,
-    `• Rekomendasi Lot (${result.effectiveRiskPercent}% Risk, ${risk?.contractSize ?? 100} oz): <b>${lot.toFixed(2)} lot</b>`,
+    `• Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${stdSpreadPoints} pts</b>`,
+    `• Entry: <b>${entry.toFixed(digits)}</b>`,
+    `• Stop Loss (SL): <b>${stopLoss.toFixed(digits)}</b> (-$${slDiff.toFixed(2)} / ${slPoints} pts)`,
+    `• Take Profit 1 (1:${rrr.toFixed(1)}): <b>${tp1.toFixed(digits)}</b> (+$${tp1Diff.toFixed(2)})`,
+    `• Take Profit 2 (1:3.0): <b>${tp2.toFixed(digits)}</b> (+$${tp2Diff.toFixed(2)})`,
+    `• Rekomendasi Lot (${result.effectiveRiskPercent}% Risk, ${risk?.contractSize ?? 100} oz): <b>${lot.toFixed(2)} lot</b>${risk?.minLotClamped && risk.actualRiskPercent !== undefined ? ` ⚠️ <i>(min lot -&gt; aktual ~${risk.actualRiskPercent}% risk)</i>` : ''}`,
     ...preNewsRiskNoteLines,
     '',
     ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
@@ -614,6 +643,8 @@ export function formatAnalisaMessage(
     return format3StageSignalNotification(result, pointSize, feed, maxSpreadPoints);
   }
 
+  const digits = deriveDigitsFromPoint(pointSize);
+  const stdSpreadPoints = normalizeSpreadToStandardPoints(result.tick.spreadPoints, pointSize);
   const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
   const overextendedLines =
     result.overextension.isOverextended && result.overextension.banner
@@ -629,11 +660,11 @@ export function formatAnalisaMessage(
       ...overextendedLines,
       `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
       '',
-      `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
+      `💵 Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${stdSpreadPoints} pts</b>`,
       '',
       '<b>🎯 Rekomendasi Zona Retest (Anti-Chasing):</b>',
-      `• Zona Entry Ideal (38.2%–61.8%): <b>${rp.zoneLow.toFixed(2)} – ${rp.zoneHigh.toFixed(2)}</b> (Ideal: <code>${rp.idealEntry.toFixed(2)}</code>)`,
-      `• Proyeksi SL: <code>${rp.stopLoss.toFixed(2)}</code> | TP1 (1:${rp.projectedRrr.toFixed(1)}): <code>${rp.takeProfit1.toFixed(2)}</code> | TP2 (1:3): <code>${rp.takeProfit2.toFixed(2)}</code>`,
+      `• Zona Entry Ideal (38.2%–61.8%): <b>${rp.zoneLow.toFixed(digits)} – ${rp.zoneHigh.toFixed(digits)}</b> (Ideal: <code>${rp.idealEntry.toFixed(digits)}</code>)`,
+      `• Proyeksi SL: <code>${rp.stopLoss.toFixed(digits)}</code> | TP1 (1:${rp.projectedRrr.toFixed(1)}): <code>${rp.takeProfit1.toFixed(digits)}</code> | TP2 (1:3): <code>${rp.takeProfit2.toFixed(digits)}</code>`,
       `• Lot Saran (${rp.riskPercent}% Risk): <code>${rp.recommendedLot.toFixed(2)} lot</code>`,
       `⚠️ <i>${escapeHtml(rp.reason)}</i>`,
       '',
@@ -650,7 +681,7 @@ export function formatAnalisaMessage(
     ...overextendedLines,
     `🎯 <b>Confluence Score: ${result.confluenceScore.total}/100</b> (Tren ${result.confluenceScore.trendAndMacroScore}/35 | S/R ${result.confluenceScore.locationAndBosScore}/35 | Trigger ${result.confluenceScore.triggerAndRsiScore}/30)`,
     '',
-    `💵 Bid / Ask: <b>${result.tick.bid.toFixed(2)}</b> / <b>${result.tick.ask.toFixed(2)}</b> | Spread: <b>${result.tick.spreadPoints} pts</b>`,
+    `💵 Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${stdSpreadPoints} pts</b>`,
     '',
     ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
     '',

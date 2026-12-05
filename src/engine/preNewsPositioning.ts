@@ -1,6 +1,11 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { VwapLocationEvaluation } from '../indicators/vwapCalculator.js';
-import { MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  MarketTick,
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+  STANDARD_XAU_POINT_SIZE,
+} from '../providers/IMarketDataProvider.js';
 import type { PreNewsSignalRecord, SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatDualWibMt5Clock } from '../utils/timeNormalizer.js';
 import { EconomicEvent } from './economicCalendar.js';
@@ -53,9 +58,13 @@ export function evaluatePreNewsPositioning(params: {
   vwapEvaluation: VwapLocationEvaluation | null;
   microCheck: TickDirectionCheck | null;
   maxSpreadPoints: number;
+  pointSize?: number;
+  digits?: number;
   nowMs: number;
 }): PreNewsPositioningEvaluation {
   const cfg = STRATEGY_CONFIG.newsGuard;
+  const pointSize = params.pointSize ?? STANDARD_XAU_POINT_SIZE;
+  const digits = params.digits ?? 2;
   const event = params.activePreNewsEvents[0];
 
   const baseEmpty = (
@@ -112,10 +121,10 @@ export function evaluatePreNewsPositioning(params: {
   }
 
   const onRightSideOfVwap =
-    candidateSide === 'BUY' ? params.tick.bid > vwap : params.tick.bid < vwap;
+    candidateSide === 'BUY' ? params.tick.bid >= vwap : params.tick.bid <= vwap;
   if (!onRightSideOfVwap) {
     return baseEmpty(
-      `PRE-NEWS POSITIONING ditahan: Harga (${params.tick.bid.toFixed(2)}) berada di sisi yang salah terhadap VWAP (${vwap.toFixed(2)}) untuk ${candidateSide}`,
+      `PRE-NEWS POSITIONING ditahan: Harga (${params.tick.bid.toFixed(digits)}) berada di sisi yang salah terhadap VWAP (${vwap.toFixed(digits)}) untuk ${candidateSide}`,
       candidateSide
     );
   }
@@ -162,21 +171,22 @@ export function evaluatePreNewsPositioning(params: {
   }
 
   const micro = params.tickMicrostructure;
+  const standardSpreadPoints = normalizeSpreadToStandardPoints(params.tick.spreadPoints, pointSize);
   const dynamicSpreadLimit =
     micro.medianSpreadPoints > 0 && micro.sampleCount >= 3
       ? roundPrice(micro.medianSpreadPoints * cfg.preNewsMaxMedianSpreadRatio, 1)
       : params.maxSpreadPoints;
-  const exceedsMax = params.tick.spreadPoints > params.maxSpreadPoints;
+  const exceedsMax = standardSpreadPoints > params.maxSpreadPoints;
   const exceedsMedianRatio =
     micro.sampleCount >= 3 &&
     micro.medianSpreadPoints > 0 &&
-    params.tick.spreadPoints > dynamicSpreadLimit;
+    standardSpreadPoints > dynamicSpreadLimit;
 
   if (exceedsMax || exceedsMedianRatio || micro.isSpreadAnomaly) {
     const spreadReason = exceedsMax
-      ? `Spread Pre-News lebar (${params.tick.spreadPoints} > ${params.maxSpreadPoints} pts)`
+      ? `Spread Pre-News lebar (${standardSpreadPoints} > ${params.maxSpreadPoints} pts)`
       : exceedsMedianRatio
-        ? `Spread Pre-News ${params.tick.spreadPoints} pts > ${cfg.preNewsMaxMedianSpreadRatio}x median (${micro.medianSpreadPoints} pts)`
+        ? `Spread Pre-News ${standardSpreadPoints} pts > ${cfg.preNewsMaxMedianSpreadRatio}x median (${micro.medianSpreadPoints} pts)`
         : micro.spreadAnomalyReason ?? 'Spread anomaly Pre-News';
     return baseEmpty(spreadReason, candidateSide, false);
   }

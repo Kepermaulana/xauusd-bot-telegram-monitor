@@ -8,12 +8,14 @@ import {
   IMarketDataProvider,
   MarketTick,
   SymbolSpecification,
+  TIMEFRAME_MS,
   Timeframe,
   calculateSpreadPoints,
   roundPrice,
 } from './IMarketDataProvider.js';
 import { createDefaultXauSpecification, deriveDigitsFromPoint } from './symbolResolver.js';
 import { createLogger } from '../utils/logger.js';
+import { getMt5ServerUtcOffsetHours } from '../utils/timeNormalizer.js';
 
 const logger = createLogger('Mt5BridgeProvider');
 
@@ -24,6 +26,7 @@ const tickPayloadSchema = z.object({
   spreadPoints: z.number().nonnegative().optional(),
   timeMs: z.number().int().positive().optional(),
   serverTimeMs: z.number().int().positive().optional(),
+  utcOffsetSec: z.number().int().optional(),
   dailyOpen: z.number().positive().optional(),
   balance: z.number().nonnegative().optional(),
   equity: z.number().nonnegative().optional(),
@@ -53,6 +56,8 @@ const candleItemSchema = z.object({
 const candlesPayloadSchema = z.object({
   symbol: z.string().min(1),
   timeframe: z.enum(['M1', 'M5', 'M15', 'H1', 'H4', 'D1']),
+  utcNormalized: z.boolean().optional(),
+  utcOffsetSec: z.number().int().optional(),
   candles: z.array(candleItemSchema).min(1),
 });
 
@@ -75,6 +80,7 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
   private readonly staleThresholdMs: number;
   private server: http.Server | null = null;
   private latestTick: MarketTick | null = null;
+  private detectedUtcOffsetSec: number | null = null;
   private activeSymbol: string;
   private symbolSpec: SymbolSpecification;
   private accountInfo: AccountSnapshot;
@@ -174,11 +180,19 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
     return list.slice(Math.max(0, list.length - count)).map((c) => ({ ...c }));
   }
 
+  private getEffectiveUtcOffsetHours(refTimeMs: number): number {
+    if (this.detectedUtcOffsetSec !== null) {
+      return Math.round((this.detectedUtcOffsetSec / 3600) * 4) / 4;
+    }
+    return getMt5ServerUtcOffsetHours(refTimeMs);
+  }
+
   private aggregateH4ToD1(h4Candles: Candle[], count: number): Candle[] {
     const dayMs = 24 * 60 * 60 * 1000;
     const grouped = new Map<number, Candle>();
     for (const c of h4Candles) {
-      const bucket = Math.floor(c.timeMs / dayMs) * dayMs;
+      const offsetMs = this.getEffectiveUtcOffsetHours(c.timeMs) * 3600_000;
+      const bucket = Math.floor((c.timeMs + offsetMs) / dayMs) * dayMs - offsetMs;
       const existing = grouped.get(bucket);
       if (!existing) {
         grouped.set(bucket, { ...c, timeMs: bucket });
@@ -318,6 +332,17 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
 
       // Always record local receipt time for timezone-safe stale detection
       const receivedAtMs = Date.now();
+      if (data.utcOffsetSec !== undefined) {
+        this.detectedUtcOffsetSec = data.utcOffsetSec;
+      } else if (data.serverTimeMs !== undefined) {
+        const diffSec = (data.serverTimeMs - receivedAtMs) / 1000;
+        const snappedHours = Math.round(diffSec / 3600);
+        // Only infer broker offset from live ticks when serverTimeMs aligns cleanly with whole-hour broker offsets
+        if (Math.abs(snappedHours) <= 5 && Math.abs(diffSec - snappedHours * 3600) <= 600) {
+          this.detectedUtcOffsetSec = snappedHours * 3600;
+        }
+      }
+
       this.latestTick = {
         symbol: data.symbol,
         bid: roundPrice(data.bid, digits),
@@ -360,9 +385,19 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
         return;
       }
 
-      const { symbol, timeframe, candles } = parsed.data;
+      const { symbol, timeframe, utcNormalized, utcOffsetSec, candles } = parsed.data;
+      if (utcOffsetSec !== undefined) {
+        this.detectedUtcOffsetSec = utcOffsetSec;
+      }
+      const receivedAtMs = Date.now();
+      const normalizedCandles = this.normalizeIncomingCandles(
+        timeframe,
+        candles,
+        Boolean(utcNormalized),
+        receivedAtMs
+      );
       this.activeSymbol = symbol;
-      this.mergeCandles(timeframe, candles);
+      this.mergeCandles(timeframe, normalizedCandles);
       this.sendJson(res, 200, {
         ok: true,
         symbol,
@@ -373,6 +408,45 @@ export class Mt5BridgeMarketDataProvider implements IMarketDataProvider {
     }
 
     this.sendJson(res, 404, { error: 'Endpoint not found' });
+  }
+
+  private normalizeIncomingCandles(
+    timeframe: Timeframe,
+    candles: Candle[],
+    utcNormalized: boolean,
+    receivedAtMs: number
+  ): Candle[] {
+    if (utcNormalized || candles.length === 0) {
+      return candles;
+    }
+
+    let shiftMs = 0;
+    if (this.detectedUtcOffsetSec !== null && this.detectedUtcOffsetSec !== 0) {
+      shiftMs = this.detectedUtcOffsetSec * 1000;
+    } else {
+      const latestCandleTimeMs = Math.max(...candles.map((c) => c.timeMs));
+      const tfMs = TIMEFRAME_MS[timeframe];
+      // Legacy uncompiled MQL5 pushes server timestamps ahead of UTC (typically GMT+2 / GMT+3)
+      if (latestCandleTimeMs > receivedAtMs + 15 * 60_000) {
+        const estimatedHours = Math.round((latestCandleTimeMs + tfMs - receivedAtMs) / 3600_000);
+        if (estimatedHours >= 1 && estimatedHours <= 5) {
+          this.detectedUtcOffsetSec = estimatedHours * 3600;
+          shiftMs = this.detectedUtcOffsetSec * 1000;
+          logger.info('Auto-normalized legacy MT5 server candle timestamps to UTC', {
+            timeframe,
+            estimatedHours,
+          });
+        }
+      }
+    }
+
+    if (shiftMs === 0) {
+      return candles;
+    }
+    return candles.map((c) => ({
+      ...c,
+      timeMs: c.timeMs - shiftMs,
+    }));
   }
 
   private mergeCandles(timeframe: Timeframe, incoming: Candle[]): void {

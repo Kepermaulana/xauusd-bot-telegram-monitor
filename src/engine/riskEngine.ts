@@ -1,5 +1,8 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
-import { roundPrice } from '../providers/IMarketDataProvider.js';
+import {
+  normalizeSpreadToStandardPoints,
+  roundPrice,
+} from '../providers/IMarketDataProvider.js';
 import { calculateLotSize, XAUUSD_CONTRACT_SIZE_OZ } from './RiskCalculator.js';
 import { SignalSide } from './TradeSignal.js';
 
@@ -17,6 +20,7 @@ export interface RiskEngineInput {
   equityUsd: number;
   riskPercent: number;
   pointSize: number;
+  digits?: number;
   contractSize?: number;
   minLot?: number;
   maxLot?: number;
@@ -42,8 +46,13 @@ export interface RiskValidationResult {
   rrrTp2: number;
   recommendedLot: number;
   riskUsd: number;
+  minLotClamped?: boolean;
+  actualRiskUsd?: number;
+  actualRiskPercent?: number;
   contractSize: number;
   spreadPoints: number;
+  rawSpreadPoints?: number;
+  digits?: number;
 }
 
 /**
@@ -52,21 +61,26 @@ export interface RiskValidationResult {
  * TP1 = 1:2, TP2 = 1:3, and 1% risk lot size (100 oz/lot).
  */
 export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult {
-  const entry = roundPrice(input.side === 'BUY' ? input.ask : input.bid, 2);
+  const digits = input.digits ?? (input.pointSize > 0 && input.pointSize <= 0.0015 ? 3 : 2);
+  const standardSpreadPoints = normalizeSpreadToStandardPoints(
+    input.spreadPoints,
+    input.pointSize
+  );
+  const entry = roundPrice(input.side === 'BUY' ? input.ask : input.bid, digits);
   const atrBuffer = roundPrice(
     Math.max(
       STRATEGY_CONFIG.risk.slMinBufferUsd,
       input.atr14 * STRATEGY_CONFIG.risk.slAtrBufferMultiplier
     ),
-    2
+    digits
   );
 
   let stopLoss: number;
   if (input.customSlPrice !== undefined && Number.isFinite(input.customSlPrice)) {
-    stopLoss = roundPrice(input.customSlPrice, 2);
+    stopLoss = roundPrice(input.customSlPrice, digits);
   } else if (input.side === 'BUY') {
     if (input.supportLevel !== null && input.supportLevel < entry) {
-      stopLoss = roundPrice(input.supportLevel - atrBuffer, 2);
+      stopLoss = roundPrice(input.supportLevel - atrBuffer, digits);
     } else {
       stopLoss = roundPrice(
         entry -
@@ -74,12 +88,12 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
             input.atr14 * STRATEGY_CONFIG.risk.slFallbackAtrMultiplier,
             STRATEGY_CONFIG.risk.slFallbackMinUsd
           ),
-        2
+        digits
       );
     }
   } else {
     if (input.resistanceLevel !== null && input.resistanceLevel > entry) {
-      stopLoss = roundPrice(input.resistanceLevel + atrBuffer, 2);
+      stopLoss = roundPrice(input.resistanceLevel + atrBuffer, digits);
     } else {
       stopLoss = roundPrice(
         entry +
@@ -87,13 +101,13 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
             input.atr14 * STRATEGY_CONFIG.risk.slFallbackAtrMultiplier,
             STRATEGY_CONFIG.risk.slFallbackMinUsd
           ),
-        2
+        digits
       );
     }
   }
 
   const contractSize = input.contractSize ?? XAUUSD_CONTRACT_SIZE_OZ;
-  const slDistanceUsd = roundPrice(Math.abs(entry - stopLoss), 2);
+  const slDistanceUsd = roundPrice(Math.abs(entry - stopLoss), digits);
   if (slDistanceUsd <= 0) {
     return {
       passed: false,
@@ -109,21 +123,24 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
       recommendedLot: 0,
       riskUsd: 0,
       contractSize,
-      spreadPoints: input.spreadPoints,
+      spreadPoints: standardSpreadPoints,
+      rawSpreadPoints: input.spreadPoints,
+      digits,
     };
   }
 
   const requiredRrr = input.minRequiredRrr ?? MIN_REQUIRED_RRR;
   const defaultTp1 =
     input.side === 'BUY'
-      ? roundPrice(entry + slDistanceUsd * requiredRrr, 2)
-      : roundPrice(entry - slDistanceUsd * requiredRrr, 2);
+      ? roundPrice(entry + slDistanceUsd * requiredRrr, digits)
+      : roundPrice(entry - slDistanceUsd * requiredRrr, digits);
 
-  const takeProfit1 = input.customTp1Price !== undefined ? roundPrice(input.customTp1Price, 2) : defaultTp1;
+  const takeProfit1 =
+    input.customTp1Price !== undefined ? roundPrice(input.customTp1Price, digits) : defaultTp1;
   const takeProfit2 =
     input.side === 'BUY'
-      ? roundPrice(entry + slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2)
-      : roundPrice(entry - slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, 2);
+      ? roundPrice(entry + slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, digits)
+      : roundPrice(entry - slDistanceUsd * STRATEGY_CONFIG.risk.tp2RrrMultiplier, digits);
 
   const tp1Distance =
     input.side === 'BUY' ? takeProfit1 - entry : entry - takeProfit1;
@@ -156,10 +173,10 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
     lotStep: input.lotStep,
   });
 
-  if (input.spreadPoints > input.maxSpreadPoints) {
+  if (standardSpreadPoints > input.maxSpreadPoints) {
     return {
       passed: false,
-      rejectReason: `Spread terlalu lebar (${input.spreadPoints} > ${input.maxSpreadPoints} pts)`,
+      rejectReason: `Spread terlalu lebar (${standardSpreadPoints} > ${input.maxSpreadPoints} pts)`,
       entry,
       stopLoss,
       takeProfit1,
@@ -170,8 +187,13 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
       rrrTp2: 3.0,
       recommendedLot: lotCalc.recommendedLot,
       riskUsd: lotCalc.riskUsd,
+      minLotClamped: lotCalc.minLotClamped,
+      actualRiskUsd: lotCalc.actualRiskUsd,
+      actualRiskPercent: lotCalc.actualRiskPercent,
       contractSize,
-      spreadPoints: input.spreadPoints,
+      spreadPoints: standardSpreadPoints,
+      rawSpreadPoints: input.spreadPoints,
+      digits,
     };
   }
 
@@ -189,8 +211,13 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
       rrrTp2: 3.0,
       recommendedLot: lotCalc.recommendedLot,
       riskUsd: lotCalc.riskUsd,
+      minLotClamped: lotCalc.minLotClamped,
+      actualRiskUsd: lotCalc.actualRiskUsd,
+      actualRiskPercent: lotCalc.actualRiskPercent,
       contractSize,
-      spreadPoints: input.spreadPoints,
+      spreadPoints: standardSpreadPoints,
+      rawSpreadPoints: input.spreadPoints,
+      digits,
     };
   }
 
@@ -206,7 +233,12 @@ export function validateTradeRisk(input: RiskEngineInput): RiskValidationResult 
     rrrTp2: 3.0,
     recommendedLot: lotCalc.recommendedLot,
     riskUsd: lotCalc.riskUsd,
+    minLotClamped: lotCalc.minLotClamped,
+    actualRiskUsd: lotCalc.actualRiskUsd,
+    actualRiskPercent: lotCalc.actualRiskPercent,
     contractSize,
-    spreadPoints: input.spreadPoints,
+    spreadPoints: standardSpreadPoints,
+    rawSpreadPoints: input.spreadPoints,
+    digits,
   };
 }

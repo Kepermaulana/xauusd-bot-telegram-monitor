@@ -150,11 +150,11 @@ function candleOverlapsWibWindow(
   }
   const barStartMin = start.minutesOfDay;
   const barEndMin = barStartMin + tfMinutes;
-  // For M1/M5 exact inclusive window; for M15 fallback include bars overlapping the window
+  // Exclude bars whose open time is at or after endMin (e.g. 20:40 bar covers 20:40..20:41 outside 20:20-20:40)
   if (tfMinutes <= 5) {
-    return barStartMin >= startMin && barStartMin <= endMin;
+    return barStartMin >= startMin && barStartMin < endMin;
   }
-  return barEndMin > startMin && barStartMin <= endMin;
+  return barEndMin > startMin && barStartMin < endMin;
 }
 
 /**
