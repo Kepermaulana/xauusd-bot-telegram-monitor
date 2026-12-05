@@ -1,4 +1,50 @@
 /**
+ * Tier-1 XAU-sensitive USD news keywords.
+ * Any USD event with impact === 'High' OR impact === 'Medium' matching these keywords
+ * is promoted to TIER1_HIGH and triggers the full 4-Phase Asymmetric News Guard.
+ */
+export const TIER1_USD_NEWS_KEYWORDS: readonly string[] = [
+  'Non-Farm',
+  'Nonfarm',
+  'NFP',
+  'Payroll',
+  'Core PCE',
+  'PCE Price',
+  'CPI',
+  'Consumer Price',
+  'PPI',
+  'Producer Price',
+  'Retail Sales',
+  'GDP',
+  'Gross Domestic Product',
+  'Initial Jobless Claims',
+  'Jobless Claims',
+  'Unemployment Claims',
+  'Unemployment Rate',
+  'FOMC',
+  'Federal Funds Rate',
+  'Fed Chair',
+  'Powell',
+  'ISM Manufacturing',
+  'ISM Services',
+] as const;
+
+/**
+ * Tier-2 XAU-sensitive USD news keywords.
+ * USD events with impact === 'Medium' matching these keywords are promoted to TIER2_MODERATE
+ * and trigger Compact News Guard (strict T-10m..T+5m block + post-release spread check).
+ */
+export const TIER2_USD_NEWS_KEYWORDS: readonly string[] = [
+  'UoM',
+  'Michigan Consumer Sentiment',
+  'Consumer Sentiment',
+  'Inflation Expectations',
+  'CB Consumer Confidence',
+  'JOLTS',
+  'ADP',
+] as const;
+
+/**
  * Centralized trading strategy & operational thresholds.
  * Keeps indicator periods, RSI zones, RRR targets, and timeouts in one place.
  */
@@ -123,9 +169,21 @@ export const STRATEGY_CONFIG = {
     maxH1AtrFromVwapOrSessionOpen: 2.5,
   },
   newsGuard: {
+    tier1Keywords: TIER1_USD_NEWS_KEYWORDS,
+    tier2Keywords: TIER2_USD_NEWS_KEYWORDS,
+    preNewsStartMinutes: 180,
+    preNewsCutoffMinutes: 45,
     preReleaseBlackoutMinutes: 15,
     postReleaseBlackoutMinutes: 5,
     postNewsWindowEndMinutes: 30,
+    tier2PreReleaseBlackoutMinutes: 10,
+    tier2PostReleaseBlackoutMinutes: 5,
+    tier2PostSpreadWindowMinutes: 15,
+    preNewsRiskPercent: 0.5,
+    preNewsMinRrr: 2.0,
+    preNewsMaxMedianSpreadRatio: 1.5,
+    preNewsReminderStartMinutes: 15,
+    preNewsReminderEndMinutes: 5,
     postNewsMinBodyEfficiency: 0.65,
     postNewsMaxMedianSpreadRatio: 1.5,
     postNewsMaxH1AtrExtension: 2.2,

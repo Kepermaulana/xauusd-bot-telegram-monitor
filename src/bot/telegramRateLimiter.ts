@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { GrammyError, Transformer } from 'grammy';
 import { createLogger } from '../utils/logger.js';
 import { getErrorMessage } from '../utils/errors.js';
@@ -87,6 +88,7 @@ export class TelegramRateLimiter {
 
   private readonly highQueue: QueuedTask[] = [];
   private readonly lowQueue: QueuedTask[] = [];
+  private readonly bypassStorage = new AsyncLocalStorage<boolean>();
   private draining = false;
   private lastSentAtMs = 0;
   private blockedUntilMs = 0;
@@ -123,10 +125,14 @@ export class TelegramRateLimiter {
     }
   }
 
+  public runBypassingRateLimiter<T>(fn: () => Promise<T>): Promise<T> {
+    return this.bypassStorage.run(true, fn);
+  }
+
   public createTransformer(): Transformer {
     return async (prev, method, payload, signal) => {
-      // Never throttle long-polling getUpdates or read-only metadata calls
-      if (!THROTTLED_METHODS.has(method)) {
+      // Never throttle long-polling getUpdates, read-only metadata, or critical bypassed protection alerts
+      if (!THROTTLED_METHODS.has(method) || this.bypassStorage.getStore() === true) {
         return prev(method, payload, signal);
       }
 

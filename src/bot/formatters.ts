@@ -1,6 +1,11 @@
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { PriceAlert, TriggeredAlert } from '../engine/AlertManager.js';
 import { DecisionValidationResult } from '../engine/decisionValidator.js';
-import { CalendarCheckResult } from '../engine/economicCalendar.js';
+import {
+  CalendarCheckResult,
+  EconomicEvent,
+  resolveEventTier,
+} from '../engine/economicCalendar.js';
 import { ForensicReport } from '../engine/forensicAnalyzer.js';
 import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
@@ -14,12 +19,17 @@ import { StrategyMode } from '../engine/strategyModeStore.js';
 import { TickMicrostructureSnapshot } from '../engine/tickMicrostructureAnalyzer.js';
 import { TradeSignal } from '../engine/TradeSignal.js';
 import { IntradayVwapContext } from '../indicators/vwapCalculator.js';
-import { formatFeedSourceLabel, FeedHealthSnapshot } from '../providers/feedHealthMonitor.js';
+import {
+  formatFeedSourceLabel,
+  FeedHealthSnapshot,
+  isGoldMarketClosedWib,
+} from '../providers/feedHealthMonitor.js';
 import { AccountSnapshot, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
-import { formatWibTimestamp } from '../utils/time.js';
+import type { PreNewsSignalRecord } from '../storage/SqliteStateStore.js';
+import { formatWibTimestamp, getWibDateParts } from '../utils/time.js';
 import {
   formatDualWibMt5Clock,
-  formatDualWibMt5Timestamp,
+  getMt5ServerClockParts,
 } from '../utils/timeNormalizer.js';
 
 export function escapeHtml(text: string): string {
@@ -184,17 +194,21 @@ export function formatLiveMonitorMessage(
   const actionBadge =
     advisory.quantMeta?.guardTag === 'NEWS_BLACKOUT'
       ? '🔴 <b>SARAN: NEWS BLACKOUT (TAHAN ENTRY)</b>'
-      : advisory.quantMeta?.guardTag === 'OVEREXTENDED'
-        ? '🛑 <b>SARAN: OVEREXTENDED (DILARANG KEJAR HARGA)</b>'
-        : advisory.quantMeta?.guardTag === 'EARLY_IMPULSE' && action !== 'WAIT'
-          ? `🚀 <b>SARAN: EARLY IMPULSE ${action}</b>`
-          : advisory.quantMeta?.guardTag === 'POST_NEWS_MOMENTUM' && action !== 'WAIT'
-            ? `⚡ <b>SARAN: POST-NEWS MOMENTUM ${action}</b>`
-            : action === 'BUY'
-              ? '🟢 <b>SARAN: BISA BUY</b>'
-              : action === 'SELL'
-                ? '🔴 <b>SARAN: BISA SELL</b>'
-                : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
+      : advisory.quantMeta?.guardTag === 'PRE_NEWS_CUTOFF'
+        ? '⛔ <b>SARAN: PRE-NEWS CUTOFF (TAHAN ENTRY BARU)</b>'
+        : advisory.quantMeta?.guardTag === 'OVEREXTENDED'
+          ? '🛑 <b>SARAN: OVEREXTENDED (DILARANG KEJAR HARGA)</b>'
+          : advisory.quantMeta?.guardTag === 'PRE_NEWS_POSITIONING' && action !== 'WAIT'
+            ? `⏳ <b>SARAN: PRE-NEWS EARLY POSITIONING ${action}</b>`
+            : advisory.quantMeta?.guardTag === 'EARLY_IMPULSE' && action !== 'WAIT'
+              ? `🚀 <b>SARAN: EARLY IMPULSE ${action}</b>`
+              : advisory.quantMeta?.guardTag === 'POST_NEWS_MOMENTUM' && action !== 'WAIT'
+                ? `⚡ <b>SARAN: POST-NEWS MOMENTUM ${action}</b>`
+                : action === 'BUY'
+                  ? '🟢 <b>SARAN: BISA BUY</b>'
+                  : action === 'SELL'
+                    ? '🔴 <b>SARAN: BISA SELL</b>'
+                    : '🟡 <b>SARAN: WAIT &amp; SEE</b>';
 
   const badge = formatFeedBadgeLine(feed, tickTimestampMs);
   const quantLines: string[] = [];
@@ -209,9 +223,13 @@ export function formatLiveMonitorMessage(
     const newsTag =
       qm.calendarStatus === 'NEWS_BLACKOUT'
         ? '🔴 BLACKOUT'
-        : qm.calendarStatus === 'POST_NEWS_MOMENTUM'
-          ? '⚡ POST-NEWS'
-          : '🟢 AMAN';
+        : qm.calendarStatus === 'PRE_NEWS_CUTOFF'
+          ? '⛔ CUTOFF'
+          : qm.calendarStatus === 'POST_NEWS_MOMENTUM'
+            ? '⚡ POST-NEWS'
+            : qm.calendarStatus === 'PRE_NEWS_POSITIONING'
+              ? '⏳ PRE-NEWS'
+              : '🟢 NORMAL';
     const ovTag = qm.overextension.isOverextended ? '🛑 OVEREXTENDED' : '✅ Normal';
     quantLines.push(
       `🕒 Sesi: <b>${escapeHtml(qm.session.displayLabel)}</b> | News: <b>${newsTag}</b>`,
@@ -346,25 +364,54 @@ function formatDiagnostic4GatesLines(
 ): string[] {
   const icon = (ok: boolean) => (ok ? '✅' : '❌');
 
-  // 1. Kalender Ekonomi (with event name, phase & remaining minutes)
-  let calDetail = 'Aman (tidak ada berita High-Impact USD)';
+  // 1. Kalender Ekonomi (4-Phase Status & Minute Countdown to Next High-Impact USD Event)
+  const refNowMs = result.calendar.evaluatedAtMs || result.tick.timestampMs;
+  const nextEv =
+    result.calendar.nextHighImpactEvent ??
+    result.calendar.todaysHighImpactUsdEvents.find((e) => e.timeMs >= refNowMs) ??
+    null;
+  const nextDiffMin = nextEv ? Math.max(0, Math.round((nextEv.timeMs - refNowMs) / 60_000)) : null;
+
+  let calDetail = 'Fase: NORMAL (Tidak ada berita High-Impact USD)';
   if (result.calendar.isBlackout && result.calendar.activeBlackoutEvents.length > 0) {
     const ev = result.calendar.activeBlackoutEvents[0];
-    const diffMin = Math.round((ev.timeMs - Date.now()) / 60_000);
-    const minStr = diffMin >= 0 ? `dalam ${diffMin} menit` : `${Math.abs(diffMin)} menit lalu`;
-    calDetail = `Blackout Fase 1 (${ev.title}, ${minStr}, T-15m..T+5m)`;
+    const diffMin = Math.round((ev.timeMs - refNowMs) / 60_000);
+    const minStr = diffMin >= 0 ? `rilis dalam ${diffMin} menit` : `${Math.abs(diffMin)} menit lalu`;
+    const onlyTier2 = result.calendar.activeBlackoutEvents.every(
+      (e) => resolveEventTier(e) === 'TIER2_MODERATE'
+    );
+    const windowTag = onlyTier2 ? 'Compact Guard T-10m s/d T+5m' : 'T-15m s/d T+5m';
+    const nextPart =
+      diffMin < 0 && nextEv && nextDiffMin !== null
+        ? ` | Berikutnya: ${nextEv.title} dalam ${nextDiffMin} menit`
+        : '';
+    calDetail = `Fase: NEWS BLACKOUT (${ev.title}, ${minStr}, ${windowTag}${nextPart})`;
+  } else if (
+    result.calendar.isPreNewsCutoff &&
+    result.calendar.activePreNewsCutoffEvents.length > 0
+  ) {
+    const ev = result.calendar.activePreNewsCutoffEvents[0];
+    const diffMin = Math.max(0, Math.round((ev.timeMs - refNowMs) / 60_000));
+    calDetail = `Fase: PRE-NEWS CUTOFF (${ev.title} rilis dalam ${diffMin} menit, T-45m s/d T-15m)`;
   } else if (result.calendar.isPostNewsWindow && result.calendar.activePostNewsEvents.length > 0) {
     const ev = result.calendar.activePostNewsEvents[0];
-    const elapsedMin = Math.max(5, Math.round((Date.now() - ev.timeMs) / 60_000));
-    calDetail = `⚡ Post-News Window (${ev.title}, T+${elapsedMin}m)`;
+    const elapsedMin = Math.max(5, Math.round((refNowMs - ev.timeMs) / 60_000));
+    const nextPart =
+      nextEv && nextDiffMin !== null
+        ? ` | Berikutnya: ${nextEv.title} dalam ${nextDiffMin} menit`
+        : '';
+    calDetail = `Fase: POST-NEWS MOMENTUM (${ev.title}, T+${elapsedMin}m${nextPart})`;
+  } else if (
+    result.calendar.isPreNewsPositioning &&
+    result.calendar.activePreNewsPositioningEvents.length > 0
+  ) {
+    const ev = result.calendar.activePreNewsPositioningEvents[0];
+    const diffMin = Math.max(0, Math.round((ev.timeMs - refNowMs) / 60_000));
+    calDetail = `Fase: PRE-NEWS POSITIONING (${ev.title} rilis dalam ${diffMin} menit, T-180m s/d T-45m)`;
+  } else if (nextEv && nextDiffMin !== null) {
+    calDetail = `Fase: NORMAL (Berikutnya: ${nextEv.title} dalam ${nextDiffMin} menit @ ${formatDualWibMt5Clock(nextEv.timeMs)})`;
   } else if (result.calendar.todaysHighImpactUsdEvents.length > 0) {
-    const nextEv = result.calendar.todaysHighImpactUsdEvents.find((e) => e.timeMs >= Date.now());
-    if (nextEv) {
-      const diffMin = Math.max(0, Math.round((nextEv.timeMs - Date.now()) / 60_000));
-      calDetail = `Aman (berikutnya: ${nextEv.title} dalam ${diffMin} menit)`;
-    } else {
-      calDetail = `Aman (${result.calendar.todaysHighImpactUsdEvents.length} berita hari ini sudah lewat)`;
-    }
+    calDetail = `Fase: NORMAL (${result.calendar.todaysHighImpactUsdEvents.length} berita hari ini sudah lewat)`;
   }
 
   // 2. Tren & Fundamental
@@ -402,6 +449,9 @@ function formatDiagnostic4GatesLines(
   return [
     '<b>📋 Rapor Diagnostik 4 Syarat:</b>',
     `${icon(result.gate1Calendar.passed)} <b>1. Kalender &amp; Sesi:</b> ${escapeHtml(result.session.displayLabel)} (${escapeHtml(result.session.wibClock)}) | ${escapeHtml(calDetail)}`,
+    ...(!result.gate1Calendar.passed
+      ? [`   └ <i>${escapeHtml(result.gate1Calendar.detail)}</i>`]
+      : []),
     `${icon(result.gate2TrendAndMacro.passed)} <b>2. Tren &amp; Fundamental:</b> ${escapeHtml(trendFundLine)}`,
     `   └ <i>${escapeHtml(result.gate2TrendAndMacro.detail)}</i>`,
     `${icon(result.gate3EntryPoint.passed)} <b>3. Konfirmasi M15/H1:</b>`,
@@ -441,19 +491,22 @@ export function format3StageSignalNotification(
 ): string {
   const side = result.decision === 'SELL' ? 'SELL' : 'BUY';
   const verdictEmoji =
-    result.decisionLabel === 'POST-NEWS MOMENTUM BUY' ||
-    result.decisionLabel === 'POST-NEWS MOMENTUM SELL'
-      ? '⚡'
-      : result.decisionLabel === 'EARLY IMPULSE BUY' ||
-          result.decisionLabel === 'EARLY IMPULSE SELL'
-        ? '🚀'
-        : result.decisionLabel === 'STRONG BUY'
-          ? '🟢'
-          : result.decisionLabel === 'MODERATE BUY'
-            ? '🟡'
-            : result.decisionLabel === 'STRONG SELL'
-              ? '🔴'
-              : '🟠';
+    result.decisionLabel === 'PRE-NEWS POSITIONING BUY' ||
+    result.decisionLabel === 'PRE-NEWS POSITIONING SELL'
+      ? '⏳'
+      : result.decisionLabel === 'POST-NEWS MOMENTUM BUY' ||
+          result.decisionLabel === 'POST-NEWS MOMENTUM SELL'
+        ? '⚡'
+        : result.decisionLabel === 'EARLY IMPULSE BUY' ||
+            result.decisionLabel === 'EARLY IMPULSE SELL'
+          ? '🚀'
+          : result.decisionLabel === 'STRONG BUY'
+            ? '🟢'
+            : result.decisionLabel === 'MODERATE BUY'
+              ? '🟡'
+              : result.decisionLabel === 'STRONG SELL'
+                ? '🔴'
+                : '🟠';
   const header = `${verdictEmoji} <b>${result.decisionLabel} — XAU/USD</b>`;
 
   const risk = result.risk;
@@ -477,7 +530,14 @@ export function format3StageSignalNotification(
   if (result.technical.liquiditySweep.confirmed) {
     tierLines.push(`🎯 <b>LIQUIDITY SWEEP CONFIRMED</b> — ${escapeHtml(result.technical.liquiditySweep.detail)}`);
   }
-  if (result.tier === 'TIER_2C_POST_NEWS') {
+  if (result.tier === 'PRE_NEWS_POSITIONING') {
+    tierLines.push(
+      `⏳ <b>SETUP: PRE-NEWS EARLY POSITIONING (RISK ${result.effectiveRiskPercent}%)</b>`
+    );
+    if (result.preNews.reasons.length > 0) {
+      tierLines.push(`   └ <i>${escapeHtml(result.preNews.reasons[0])}</i>`);
+    }
+  } else if (result.tier === 'TIER_2C_POST_NEWS') {
     tierLines.push(
       `⚡ <b>POST-NEWS MOMENTUM (M5, RISK ${result.effectiveRiskPercent}%)</b>`
     );
@@ -502,6 +562,26 @@ export function format3StageSignalNotification(
     tierLines.push(`🏆 <b>TIER 1: SWING CONFLUENCE (RISK ${result.effectiveRiskPercent}%)</b>`);
   }
 
+  const preNewsEvent =
+    result.tier === 'PRE_NEWS_POSITIONING'
+      ? result.preNews.activeWindow &&
+        result.preNews.eventTitle &&
+        result.preNews.eventTimeMs !== null
+        ? { title: result.preNews.eventTitle, timeMs: result.preNews.eventTimeMs }
+        : result.calendar.activePreNewsPositioningEvents[0]
+          ? {
+              title: result.calendar.activePreNewsPositioningEvents[0].title,
+              timeMs: result.calendar.activePreNewsPositioningEvents[0].timeMs,
+            }
+          : null
+      : null;
+
+  const preNewsRiskNoteLines = preNewsEvent
+    ? [
+        `• ⚠️ Jadwal ${escapeHtml(preNewsEvent.title)} pukul ${escapeHtml(formatDualWibMt5Clock(preNewsEvent.timeMs))} — bot akan mengirim pengingat geser SL ke Break-Even 15 menit sebelum rilis.`,
+      ]
+    : [];
+
   return [
     header,
     `<code>[MODE: READ-ONLY ADVISORY • ${result.strategyMode.toUpperCase()}]</code>`,
@@ -516,6 +596,7 @@ export function format3StageSignalNotification(
     `• Take Profit 1 (1:${rrr.toFixed(1)}): <b>${tp1.toFixed(2)}</b> (+$${tp1Diff.toFixed(2)})`,
     `• Take Profit 2 (1:3.0): <b>${tp2.toFixed(2)}</b> (+$${tp2Diff.toFixed(2)})`,
     `• Rekomendasi Lot (${result.effectiveRiskPercent}% Risk, ${risk?.contractSize ?? 100} oz): <b>${lot.toFixed(2)} lot</b>`,
+    ...preNewsRiskNoteLines,
     '',
     ...formatDiagnostic4GatesLines(result, pointSize, maxSpreadPoints),
     '',
@@ -577,29 +658,134 @@ export function formatAnalisaMessage(
   ].join('\n');
 }
 
+function formatNewsDualClock(timeMs: number, includeDate: boolean): string {
+  const wib = getWibDateParts(timeMs);
+  const mt5 = getMt5ServerClockParts(timeMs);
+  const mt5Hm = mt5.clock.replace(/\s*MT5$/i, '');
+  const clockStr = `🕒 ${wib.clock} (${mt5Hm} Server MT5)`;
+  if (!includeDate) {
+    return clockStr;
+  }
+  const weekday = new Intl.DateTimeFormat('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    weekday: 'short',
+  }).format(new Date(timeMs));
+  return `${weekday}, ${wib.dateKey} | ${clockStr}`;
+}
+
+function formatNewsEventStatus(ev: EconomicEvent, nowMs: number): string {
+  const cfg = STRATEGY_CONFIG.newsGuard;
+  const tier = resolveEventTier(ev);
+  if (tier === 'TIER2_MODERATE') {
+    const preMs = cfg.tier2PreReleaseBlackoutMinutes * 60_000;
+    const postMs = cfg.tier2PostReleaseBlackoutMinutes * 60_000;
+    const spreadEndMs = cfg.tier2PostSpreadWindowMinutes * 60_000;
+    if (nowMs >= ev.timeMs - preMs && nowMs <= ev.timeMs + postMs) {
+      return '🛑 Blackout Active';
+    }
+    if (nowMs > ev.timeMs + postMs && nowMs <= ev.timeMs + spreadEndMs) {
+      return '📏 Validasi Spread';
+    }
+    if (nowMs > ev.timeMs + spreadEndMs) {
+      return '✅ Selesai';
+    }
+    return '📅 Terjadwal (Compact Guard T-10m)';
+  }
+
+  const preStartMs = cfg.preNewsStartMinutes * 60_000;
+  const cutoffMs = cfg.preNewsCutoffMinutes * 60_000;
+  const preBlackoutMs = cfg.preReleaseBlackoutMinutes * 60_000;
+  const postBlackoutMs = cfg.postReleaseBlackoutMinutes * 60_000;
+  const postEndMs = cfg.postNewsWindowEndMinutes * 60_000;
+
+  if (nowMs >= ev.timeMs - preBlackoutMs && nowMs <= ev.timeMs + postBlackoutMs) {
+    return '🛑 Blackout Active';
+  }
+  if (nowMs >= ev.timeMs - cutoffMs && nowMs < ev.timeMs - preBlackoutMs) {
+    return '⛔ Pre-News Cutoff';
+  }
+  if (nowMs > ev.timeMs + postBlackoutMs && nowMs <= ev.timeMs + postEndMs) {
+    return '⚡ Post-News Window';
+  }
+  if (nowMs >= ev.timeMs - preStartMs && nowMs < ev.timeMs - cutoffMs) {
+    return '⏳ Pre-News Window';
+  }
+  if (nowMs > ev.timeMs + postEndMs) {
+    return '✅ Selesai';
+  }
+  return '📅 Terjadwal (4-Phase Guard)';
+}
+
+function formatNewsEventRow(ev: EconomicEvent, nowMs: number, includeDate: boolean): string {
+  const tier = resolveEventTier(ev);
+  const tierLabel = tier === 'TIER2_MODERATE' ? '[TIER-2 PROMOTED]' : '[TIER-1 HIGH]';
+  const timeStr = formatNewsDualClock(ev.timeMs, includeDate);
+  const statusStr = formatNewsEventStatus(ev, nowMs);
+  const forecastStr = ev.forecast ? ` (Est: ${escapeHtml(ev.forecast)})` : '';
+  return `• ${escapeHtml(timeStr)} | <code>${tierLabel}</code> — <b>${escapeHtml(ev.title)}</b>${forecastStr} • <i>${escapeHtml(statusStr)}</i>`;
+}
+
 export function formatNewsMessage(calendar: CalendarCheckResult, nowDualTime: string): string {
+  const refNowMs = calendar.evaluatedAtMs || Date.now();
+  const isWeekendClosed = isGoldMarketClosedWib(refNowMs);
+  const onlyTier2Blackout =
+    calendar.activeBlackoutEvents.length > 0 &&
+    calendar.activeBlackoutEvents.every((e) => resolveEventTier(e) === 'TIER2_MODERATE');
+
   const statusBadge = calendar.isBlackout
-    ? '🔴 <b>STATUS: NEWS_BLACKOUT (Fase 1: T-15m s/d T+5m Rilis Berita USD)</b>'
-    : calendar.isPostNewsWindow
-      ? '⚡ <b>STATUS: POST-NEWS MOMENTUM WINDOW (Fase 2: T+5m s/d T+30m)</b>'
-      : '🟢 <b>STATUS: AMAN (Tidak berada dalam jendela berita High-Impact USD)</b>';
+    ? onlyTier2Blackout
+      ? '🔴 <b>STATUS: NEWS BLACKOUT (Compact Guard: T-10m s/d T+5m Rilis USD Tier-2)</b>'
+      : '🔴 <b>STATUS: NEWS BLACKOUT (Fase 1B: T-15m s/d T+5m Rilis Berita USD)</b>'
+    : calendar.isPreNewsCutoff
+      ? '⛔ <b>STATUS: PRE-NEWS CUTOFF (Fase 1A: T-45m s/d T-15m — Tahan Entry Baru)</b>'
+      : calendar.isPostNewsWindow
+        ? '⚡ <b>STATUS: POST-NEWS MOMENTUM WINDOW (Fase 2: T+5m s/d T+30m)</b>'
+        : calendar.isPreNewsPositioning
+          ? '⏳ <b>STATUS: PRE-NEWS POSITIONING (Fase 0: T-180m s/d T-45m — Risk 0.5%)</b>'
+          : '🟢 <b>STATUS: NORMAL / AMAN (Tidak berada dalam jendela blackout USD)</b>';
 
   const eventsList =
-    calendar.todaysHighImpactUsdEvents.length === 0
-      ? ['• Tidak ada jadwal berita High-Impact USD hari ini (atau kalender sedang mode fallback).']
-      : calendar.todaysHighImpactUsdEvents.map(
-          (ev) =>
-            `• <b>${escapeHtml(formatDualWibMt5Timestamp(ev.timeMs))}</b> — ${escapeHtml(ev.title)}${ev.forecast ? ` (Est: ${escapeHtml(ev.forecast)})` : ''}`
-        );
+    calendar.todaysHighImpactUsdEvents.length > 0
+      ? calendar.todaysHighImpactUsdEvents.map((ev) => formatNewsEventRow(ev, refNowMs, false))
+      : isWeekendClosed
+        ? [
+            '• ⏸️ <b>Pasar XAU/USD tutup akhir pekan hingga Senin 05:00 WIB</b> (tidak ada jadwal rilis hari ini).',
+          ]
+        : [
+            '• Tidak ada jadwal berita USD Tier-1 / Tier-2 hari ini (atau kalender sedang mode fallback).',
+          ];
+
+  const todayIds = new Set(calendar.todaysHighImpactUsdEvents.map((e) => e.id));
+  const upcomingLater = (calendar.upcomingWeekEvents ?? []).filter((e) => !todayIds.has(e.id));
+
+  const upcomingLines: string[] = [];
+  if (isWeekendClosed && calendar.todaysHighImpactUsdEvents.length === 0) {
+    upcomingLines.push('', '<b>📆 Pratinjau Jadwal Penting Pekan Depan:</b>');
+    if (upcomingLater.length > 0) {
+      upcomingLines.push(
+        ...upcomingLater.slice(0, 10).map((ev) => formatNewsEventRow(ev, refNowMs, true))
+      );
+    } else {
+      upcomingLines.push(
+        '• Pratinjau jadwal penting pekan depan belum tersedia di feed kalender saat ini.'
+      );
+    }
+  } else if (upcomingLater.length > 0) {
+    upcomingLines.push('', '<b>📆 Jadwal Penting Pekan Berjalan (Mendatang):</b>');
+    upcomingLines.push(
+      ...upcomingLater.slice(0, 10).map((ev) => formatNewsEventRow(ev, refNowMs, true))
+    );
+  }
 
   return [
-    '<b>📅 KALENDER EKONOMI HIGH-IMPACT USD (WIB / MT5)</b>',
+    '<b>📅 KALENDER EKONOMI XAU-SENSITIVE USD (WIB / MT5)</b>',
     '',
     statusBadge,
     `• Sumber Data: <code>${escapeHtml(calendar.source)}</code>`,
     '',
     '<b>Jadwal Hari Ini:</b>',
     ...eventsList,
+    ...upcomingLines,
     '',
     `🕒 Dicek pada: ${escapeHtml(nowDualTime)}`,
   ].join('\n');
@@ -879,5 +1065,42 @@ export function formatSessionStatusMessage(params: {
     '<b>Perintah:</b>',
     '• <code>/sesi on</code> / <code>/sesi off</code> — Aktifkan / matikan pengingat',
     '• <code>/sesi test</code> (atau <code>/sesi test overlap</code>) — Kirim contoh notifikasi',
+  ].join('\n');
+}
+
+export function formatPreNewsBreakEvenReminderMessage(params: {
+  eventTitle: string;
+  eventTimeUtcMs: number;
+  signals: PreNewsSignalRecord[];
+  tick?: MarketTick;
+  nowMs?: number;
+}): string {
+  const nowMs = params.nowMs ?? Date.now();
+  const minsRemaining = Math.max(1, Math.round((params.eventTimeUtcMs - nowMs) / 60_000));
+  const wibNow = getWibDateParts(nowMs);
+  const mt5Now = getMt5ServerClockParts(nowMs);
+  const mt5NowHm = mt5Now.clock.replace(/\s*MT5$/i, '');
+  const wibRelease = getWibDateParts(params.eventTimeUtcMs);
+
+  const signalLines = params.signals.map(
+    (s) =>
+      `• <b>${s.direction} @ ${s.entryPrice.toFixed(2)}</b> | SL Awal: <code>${s.stopLoss.toFixed(2)}</code> | TP1: <code>${s.takeProfit1.toFixed(2)}</code>`
+  );
+
+  const livePriceLine = params.tick
+    ? `💵 Harga XAU/USD Live: Bid <b>${params.tick.bid.toFixed(2)}</b> / Ask <b>${params.tick.ask.toFixed(2)}</b> (Spread <b>${params.tick.spreadPoints} pts</b>)`
+    : '💵 Harga XAU/USD Live: <i>Menunggu tick live</i>';
+
+  return [
+    `🛡️ <b>PENGINGAT PROTEKSI PRE-NEWS (${minsRemaining} MENIT LAGI RILIS ${escapeHtml(params.eventTitle)})</b>`,
+    '<code>[PROTEKSI SL+ / BREAK-EVEN • READ-ONLY]</code>',
+    '',
+    `🕒 ${escapeHtml(wibNow.clock)} (${escapeHtml(mt5NowHm)} Server MT5) | Rilis: ${escapeHtml(wibRelease.clock)}`,
+    '',
+    '<b>Ringkasan Sinyal Pre-News Sebelumnya:</b>',
+    ...signalLines,
+    livePriceLine,
+    '',
+    '⚠️ <i>Jika posisi masih berjalan dan sudah profit, segera geser Stop Loss ke titik impas (Break-Even / SL+) atau amankan sebagian profit di MT5 sebelum spread melebar.</i>',
   ].join('\n');
 }

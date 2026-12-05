@@ -14,7 +14,7 @@ import {
 } from '../indicators/vwapCalculator.js';
 import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
-import { CalendarCheckResult } from './economicCalendar.js';
+import { CalendarCheckResult, CalendarStatus, resolveEventTier } from './economicCalendar.js';
 import { FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
 import {
   evaluateEarlyImpulseBreakout,
@@ -65,8 +65,15 @@ export interface LiveAdvisoryQuantMeta {
   session: SessionEvaluation;
   vwapContext: IntradayVwapContext;
   overextension: OverextensionGuardResult;
-  calendarStatus: 'AMAN' | 'NEWS_BLACKOUT' | 'POST_NEWS_MOMENTUM';
-  guardTag: 'EARLY_IMPULSE' | 'POST_NEWS_MOMENTUM' | 'OVEREXTENDED' | 'NEWS_BLACKOUT' | 'STANDARD';
+  calendarStatus: CalendarStatus;
+  guardTag:
+    | 'EARLY_IMPULSE'
+    | 'PRE_NEWS_POSITIONING'
+    | 'PRE_NEWS_CUTOFF'
+    | 'POST_NEWS_MOMENTUM'
+    | 'OVEREXTENDED'
+    | 'NEWS_BLACKOUT'
+    | 'STANDARD';
 }
 
 export interface LiveAdvisory {
@@ -268,8 +275,7 @@ export function buildLiveAdvisory(input: {
   });
 
   const calendar = input.quantContext?.calendar;
-  const calendarStatus: 'AMAN' | 'NEWS_BLACKOUT' | 'POST_NEWS_MOMENTUM' =
-    calendar?.status ?? 'AMAN';
+  const calendarStatus: CalendarStatus = calendar?.status ?? 'AMAN';
 
   const makeMeta = (
     guardTag: LiveAdvisoryQuantMeta['guardTag'],
@@ -282,20 +288,79 @@ export function buildLiveAdvisory(input: {
     guardTag,
   });
 
-  // 1. Asymmetric News Guard — Phase 1 Hard Blackout (T-15m to T+5m)
+  // 1. Asymmetric News Guard — Phase 1B / Compact Guard Hard Blackout
   if (calendar?.isBlackout) {
     const evNames = calendar.activeBlackoutEvents.map((e) => e.title).join(', ') || 'USD News';
+    const onlyTier2 = calendar.activeBlackoutEvents.every(
+      (e) => resolveEventTier(e) === 'TIER2_MODERATE'
+    );
+    const windowStr = onlyTier2 ? 'T-10m s/d T+5m' : 'T-15m s/d T+5m';
     return {
       overview,
       action: 'WAIT',
-      headline: `NEWS BLACKOUT (${evNames}) — Tahan Entry (T-15m s/d T+5m)`,
+      headline: `NEWS BLACKOUT (${evNames}) — Tahan Entry (${windowStr})`,
       reasons: [
-        `Fase 1 Hard Blackout aktif untuk berita High-Impact USD: ${evNames}`,
+        `${onlyTier2 ? 'Compact Guard' : 'Fase 1B Hard Blackout'} aktif untuk berita USD: ${evNames}`,
         `Trend H4: ${overview.h4Trend} | Trend H1: ${overview.h1Trend} | Spread: ${input.tick.spreadPoints} pts`,
       ],
       spreadOk,
       plan: null,
       quantMeta: makeMeta('NEWS_BLACKOUT'),
+    };
+  }
+
+  // 1C. Compact News Guard post-release spread check (Tier-2 Moderate T+5m..T+15m)
+  if (calendar?.isTier2PostReleaseSpreadGuard && calendar.activeTier2PostReleaseEvents.length > 0) {
+    const ev = calendar.activeTier2PostReleaseEvents[0];
+    const micro = input.quantContext?.tickMicrostructure;
+    const dynamicLimit =
+      micro && micro.medianSpreadPoints > 0 && micro.sampleCount >= 3
+        ? roundPrice(
+            micro.medianSpreadPoints * STRATEGY_CONFIG.newsGuard.postNewsMaxMedianSpreadRatio,
+            1
+          )
+        : input.maxSpreadPoints;
+    const wideSpread =
+      !spreadOk ||
+      Boolean(micro?.isSpreadAnomaly) ||
+      Boolean(
+        micro &&
+          micro.sampleCount >= 3 &&
+          micro.medianSpreadPoints > 0 &&
+          input.tick.spreadPoints > dynamicLimit
+      );
+    if (wideSpread) {
+      return {
+        overview,
+        action: 'WAIT',
+        headline: `WAIT — Spread pasca-rilis ${ev.title} belum normal (${input.tick.spreadPoints} pts)`,
+        reasons: [
+          `Compact Guard pasca-rilis ${ev.title}: menunggu spread normal (<= ${dynamicLimit} pts)`,
+          `Trend H4: ${overview.h4Trend} | Trend H1: ${overview.h1Trend}`,
+        ],
+        spreadOk: false,
+        plan: null,
+        quantMeta: makeMeta('STANDARD'),
+      };
+    }
+  }
+
+  // 1A. Pre-News Cutoff (T-45m to T-15m)
+  if (calendar?.isPreNewsCutoff) {
+    const ev = calendar.activePreNewsCutoffEvents[0];
+    const minsLeft = ev ? Math.max(1, Math.round((ev.timeMs - nowMs) / 60_000)) : 0;
+    const evTitle = ev?.title ?? 'USD News';
+    return {
+      overview,
+      action: 'WAIT',
+      headline: `PRE-NEWS CUTOFF (${evTitle} dalam ${minsLeft} menit) — Tahan Entry Baru`,
+      reasons: [
+        `Fase 1A Pre-News Cutoff (T-45m s/d T-15m): Terlalu dekat dengan rilis ${evTitle} dalam ${minsLeft} menit`,
+        `Trend H4: ${overview.h4Trend} | Trend H1: ${overview.h1Trend} | Spread: ${input.tick.spreadPoints} pts`,
+      ],
+      spreadOk,
+      plan: null,
+      quantMeta: makeMeta('PRE_NEWS_CUTOFF'),
     };
   }
 
@@ -431,8 +496,12 @@ export function buildLiveAdvisory(input: {
     }
   }
 
-  // 4. Early Impulse Breakout Detector (TIER 2B — M5/M15 London & NY Killzone)
-  if (input.quantContext?.tickMicrostructure && input.quantContext?.fundamental) {
+  // 4. Early Impulse Breakout Detector (TIER 2B — disabled during Pre-News Positioning window)
+  if (
+    !calendar?.isPreNewsPositioning &&
+    input.quantContext?.tickMicrostructure &&
+    input.quantContext?.fundamental
+  ) {
     const closedH1 = input.h1Candles.length > 5 ? input.h1Candles.slice(0, -1) : input.h1Candles;
     const h4h1Sr = detectH4H1SupportResistance({
       h4Candles: input.h4Candles.length > 5 ? input.h4Candles.slice(0, -1) : input.h4Candles,
@@ -542,13 +611,22 @@ export function buildLiveAdvisory(input: {
           : Math.max(...recentSwings.map((c) => c.high))
         : null;
 
+    const isPreNewsMode = Boolean(calendar?.isPreNewsPositioning);
+    const effectiveRiskPercent = isPreNewsMode
+      ? Math.min(STRATEGY_CONFIG.newsGuard.preNewsRiskPercent, input.riskPercent)
+      : input.riskPercent;
+    const vwapAlignedForPreNews =
+      !isPreNewsMode ||
+      (vwapContext.vwap !== null &&
+        (isBuy ? input.tick.bid > vwapContext.vwap : input.tick.bid < vwapContext.vwap));
+
     const plan = buildAdvisoryPlanFromRiskEngine({
       side,
       tick: input.tick,
       overview,
       swingPrice: swingExtreme,
       equityUsd: input.equityUsd,
-      riskPercent: input.riskPercent,
+      riskPercent: effectiveRiskPercent,
       pointSize: input.pointSize,
       maxSpreadPoints: input.maxSpreadPoints,
       contractSize: input.contractSize,
@@ -570,7 +648,22 @@ export function buildLiveAdvisory(input: {
         reasons,
         spreadOk,
         plan,
-        quantMeta: makeMeta('STANDARD'),
+        quantMeta: makeMeta(isPreNewsMode ? 'PRE_NEWS_POSITIONING' : 'STANDARD'),
+      };
+    }
+
+    if (isPreNewsMode && !vwapAlignedForPreNews) {
+      reasons.push(
+        `Harga belum berada di sisi Intraday VWAP yang tepat (${vwapContext.vwap?.toFixed(2) ?? 'N/A'}) untuk Pre-News ${side}`
+      );
+      return {
+        overview,
+        action: 'WAIT',
+        headline: `⏳ PRE-NEWS POSITIONING — Tunggu harga ${isBuy ? 'di atas' : 'di bawah'} VWAP`,
+        reasons,
+        spreadOk,
+        plan: null,
+        quantMeta: makeMeta('PRE_NEWS_POSITIONING'),
       };
     }
 
@@ -586,15 +679,17 @@ export function buildLiveAdvisory(input: {
       return {
         overview,
         action: side,
-        headline: `REKOMENDASI ${side} — Confluence Terpenuhi`,
+        headline: isPreNewsMode
+          ? `⏳ PRE-NEWS POSITIONING ${side} (Risk ${effectiveRiskPercent}%)`
+          : `REKOMENDASI ${side} — Confluence Terpenuhi`,
         reasons,
         spreadOk,
         plan,
-        quantMeta: makeMeta('STANDARD'),
+        quantMeta: makeMeta(isPreNewsMode ? 'PRE_NEWS_POSITIONING' : 'STANDARD'),
       };
     }
 
-    if (nearEma || nearSr) {
+    if (!isPreNewsMode && (nearEma || nearSr)) {
       reasons.push(`Harga dekat area pullback (${overview.m15Ema50}), tunggu candle konfirmasi M15`);
       return {
         overview,

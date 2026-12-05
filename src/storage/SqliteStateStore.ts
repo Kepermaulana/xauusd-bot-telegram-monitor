@@ -1,10 +1,36 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { AlertDirection, PriceAlert } from '../engine/AlertManager.js';
+import { SignalSide } from '../engine/TradeSignal.js';
 
 export const DEFAULT_SQLITE_DB_PATH = path.resolve(process.cwd(), 'data', 'bot-state.db');
 export const DEFAULT_UPDATE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export interface PreNewsSignalRecord {
+  id: string;
+  eventTitle: string;
+  eventTimeUtcMs: number;
+  direction: SignalSide;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit1: number;
+  createdAtMs: number;
+  remindedAtMs: number | null;
+}
+
+export interface InsertPreNewsSignalInput {
+  id?: string;
+  eventTitle: string;
+  eventTimeUtcMs: number;
+  direction: SignalSide;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit1: number;
+  createdAtMs?: number;
+  remindedAtMs?: number | null;
+}
 
 /**
  * Lightweight SQLite persistence layer using Node.js built-in node:sqlite (WAL mode).
@@ -48,6 +74,21 @@ export class SqliteStateStore {
 
       CREATE INDEX IF NOT EXISTS idx_processed_updates_ts
         ON processed_updates(processed_at_ms);
+
+      CREATE TABLE IF NOT EXISTS pre_news_signals (
+        id TEXT PRIMARY KEY,
+        event_title TEXT NOT NULL,
+        event_time_utc_ms INTEGER NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('BUY', 'SELL')),
+        entry_price REAL NOT NULL,
+        stop_loss REAL NOT NULL,
+        take_profit1 REAL NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        reminded_at_ms INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_pre_news_signals_pending
+        ON pre_news_signals(reminded_at_ms, event_time_utc_ms);
     `);
   }
 
@@ -152,5 +193,179 @@ export class SqliteStateStore {
     const stmt = this.db.prepare('DELETE FROM processed_updates WHERE processed_at_ms < ?');
     const result = stmt.run(cutoff);
     return Number(result.changes);
+  }
+
+  public insertPreNewsSignal(input: InsertPreNewsSignalInput): PreNewsSignalRecord {
+    const createdAtMs = input.createdAtMs ?? Date.now();
+    const id =
+      input.id ??
+      `${input.eventTimeUtcMs}-${createdAtMs}-${input.direction}-${Math.round(input.entryPrice * 100)}`;
+    const remindedAtMs = input.remindedAtMs ?? null;
+
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO pre_news_signals (
+        id,
+        event_title,
+        event_time_utc_ms,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profit1,
+        created_at_ms,
+        reminded_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      id,
+      input.eventTitle,
+      input.eventTimeUtcMs,
+      input.direction,
+      input.entryPrice,
+      input.stopLoss,
+      input.takeProfit1,
+      createdAtMs,
+      remindedAtMs
+    );
+
+    const selectStmt = this.db.prepare(`
+      SELECT
+        id,
+        event_title,
+        event_time_utc_ms,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profit1,
+        created_at_ms,
+        reminded_at_ms
+      FROM pre_news_signals
+      WHERE id = ?
+    `);
+    const row = selectStmt.get(id) as {
+      id: string;
+      event_title: string;
+      event_time_utc_ms: number;
+      direction: SignalSide;
+      entry_price: number;
+      stop_loss: number;
+      take_profit1: number;
+      created_at_ms: number;
+      reminded_at_ms: number | null;
+    };
+
+    return this.mapPreNewsRow(row);
+  }
+
+  public listPreNewsSignals(): PreNewsSignalRecord[] {
+    const stmt = this.db.prepare(`
+      SELECT
+        id,
+        event_title,
+        event_time_utc_ms,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profit1,
+        created_at_ms,
+        reminded_at_ms
+      FROM pre_news_signals
+      ORDER BY event_time_utc_ms ASC, created_at_ms ASC
+    `);
+    const rows = stmt.all() as Array<{
+      id: string;
+      event_title: string;
+      event_time_utc_ms: number;
+      direction: SignalSide;
+      entry_price: number;
+      stop_loss: number;
+      take_profit1: number;
+      created_at_ms: number;
+      reminded_at_ms: number | null;
+    }>;
+    return rows.map((row) => this.mapPreNewsRow(row));
+  }
+
+  /**
+   * Lists unreminded Pre-News Positioning signals currently inside the T-15m .. T-5m
+   * protection reminder window prior to their High-Impact USD release.
+   */
+  public listPendingPreNewsReminders(
+    nowMs: number = Date.now(),
+    windowStartMinutes: number = STRATEGY_CONFIG.newsGuard.preNewsReminderStartMinutes,
+    windowEndMinutes: number = STRATEGY_CONFIG.newsGuard.preNewsReminderEndMinutes
+  ): PreNewsSignalRecord[] {
+    const minEventTimeMs = nowMs + windowEndMinutes * 60_000;
+    const maxEventTimeMs = nowMs + windowStartMinutes * 60_000;
+    const stmt = this.db.prepare(`
+      SELECT
+        id,
+        event_title,
+        event_time_utc_ms,
+        direction,
+        entry_price,
+        stop_loss,
+        take_profit1,
+        created_at_ms,
+        reminded_at_ms
+      FROM pre_news_signals
+      WHERE reminded_at_ms IS NULL
+        AND event_time_utc_ms >= ?
+        AND event_time_utc_ms <= ?
+      ORDER BY event_time_utc_ms ASC, created_at_ms ASC
+    `);
+    const rows = stmt.all(minEventTimeMs, maxEventTimeMs) as Array<{
+      id: string;
+      event_title: string;
+      event_time_utc_ms: number;
+      direction: SignalSide;
+      entry_price: number;
+      stop_loss: number;
+      take_profit1: number;
+      created_at_ms: number;
+      reminded_at_ms: number | null;
+    }>;
+    return rows.map((row) => this.mapPreNewsRow(row));
+  }
+
+  public markPreNewsSignalReminded(id: string, remindedAtMs: number = Date.now()): boolean {
+    const stmt = this.db.prepare(
+      'UPDATE pre_news_signals SET reminded_at_ms = ? WHERE id = ? AND reminded_at_ms IS NULL'
+    );
+    const result = stmt.run(remindedAtMs, id);
+    return Number(result.changes) > 0;
+  }
+
+  public markPreNewsSignalsReminded(ids: string[], remindedAtMs: number = Date.now()): number {
+    let updated = 0;
+    for (const id of ids) {
+      if (this.markPreNewsSignalReminded(id, remindedAtMs)) {
+        updated++;
+      }
+    }
+    return updated;
+  }
+
+  private mapPreNewsRow(row: {
+    id: string;
+    event_title: string;
+    event_time_utc_ms: number;
+    direction: SignalSide;
+    entry_price: number;
+    stop_loss: number;
+    take_profit1: number;
+    created_at_ms: number;
+    reminded_at_ms: number | null;
+  }): PreNewsSignalRecord {
+    return {
+      id: row.id,
+      eventTitle: row.event_title,
+      eventTimeUtcMs: Number(row.event_time_utc_ms),
+      direction: row.direction,
+      entryPrice: Number(row.entry_price),
+      stopLoss: Number(row.stop_loss),
+      takeProfit1: Number(row.take_profit1),
+      createdAtMs: Number(row.created_at_ms),
+      remindedAtMs: row.reminded_at_ms === null ? null : Number(row.reminded_at_ms),
+    };
   }
 }

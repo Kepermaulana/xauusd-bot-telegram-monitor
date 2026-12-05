@@ -12,7 +12,11 @@ import { Candle, MarketTick, roundPrice } from '../providers/IMarketDataProvider
 import { DxyProvider } from '../providers/dxyProvider.js';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
-import { CalendarCheckResult, EconomicCalendarService } from './economicCalendar.js';
+import {
+  CalendarCheckResult,
+  EconomicCalendarService,
+  resolveEventTier,
+} from './economicCalendar.js';
 import { evaluateFundamental, FundamentalAnalysisResult } from './fundamentalAnalyzer.js';
 import {
   EarlyImpulseEvaluation,
@@ -23,6 +27,10 @@ import {
   PostNewsContinuationResult,
 } from './impulseBreakout.js';
 import { MacroContextStore } from './macroContextStore.js';
+import {
+  evaluatePreNewsPositioning,
+  PreNewsPositioningEvaluation,
+} from './preNewsPositioning.js';
 import { calculateLotSize } from './RiskCalculator.js';
 import { RiskValidationResult, validateTradeRisk } from './riskEngine.js';
 import {
@@ -45,10 +53,12 @@ export type DecisionLabel =
   | 'STRONG BUY'
   | 'MODERATE BUY'
   | 'EARLY IMPULSE BUY'
+  | 'PRE-NEWS POSITIONING BUY'
   | 'POST-NEWS MOMENTUM BUY'
   | 'STRONG SELL'
   | 'MODERATE SELL'
   | 'EARLY IMPULSE SELL'
+  | 'PRE-NEWS POSITIONING SELL'
   | 'POST-NEWS MOMENTUM SELL'
   | 'WAIT RETEST'
   | 'WAIT & SEE';
@@ -58,6 +68,7 @@ export type SetupTier =
   | 'TIER_2_INTRADAY'
   | 'TIER_2B_EARLY_IMPULSE'
   | 'TIER_2C_POST_NEWS'
+  | 'PRE_NEWS_POSITIONING'
   | null;
 
 export interface GateStatus {
@@ -109,6 +120,7 @@ export interface DecisionValidationResult {
   vwapEvaluation: VwapLocationEvaluation | null;
   overextension: OverextensionGuardResult;
   earlyImpulse: EarlyImpulseEvaluation;
+  preNews: PreNewsPositioningEvaluation;
   postNews: PostNewsContinuationResult;
   risk: RiskValidationResult | null;
   signal: TradeSignal | null;
@@ -402,6 +414,7 @@ export class DecisionValidator {
   private readonly tickAnalyzer: TickMicrostructureAnalyzer;
   private readonly defaultMode: StrategyMode;
   private readonly cooldownMs: number;
+  private readonly preNewsRiskPercent: number;
   private lastEvaluatedCandleTimeMs: number | null = null;
   private lastSignalEmittedAtMs: number | null = null;
   private lastNotifiedBlackoutId: string | null = null;
@@ -421,6 +434,7 @@ export class DecisionValidator {
     tickAnalyzer?: TickMicrostructureAnalyzer;
     defaultMode?: StrategyMode;
     cooldownMinutes: number;
+    preNewsRiskPercent?: number;
   }) {
     this.dxyProvider = params.dxyProvider;
     this.macroStore = params.macroStore;
@@ -430,6 +444,8 @@ export class DecisionValidator {
     this.tickAnalyzer = params.tickAnalyzer ?? new TickMicrostructureAnalyzer();
     this.defaultMode = params.defaultMode ?? 'balanced';
     this.cooldownMs = params.cooldownMinutes * 60 * 1000;
+    this.preNewsRiskPercent =
+      params.preNewsRiskPercent ?? STRATEGY_CONFIG.newsGuard.preNewsRiskPercent;
 
     const saved = this.stateStore?.getJson<Partial<PersistedSignalGuardState>>(SIGNAL_GUARD_KEY);
     if (saved) {
@@ -526,6 +542,39 @@ export class DecisionValidator {
       nowMs,
     });
 
+    // Phase 0 Pre-News Positioning (T-180m to T-45m)
+    const preNewsH4H1Side: SignalSide | null =
+      technical.h4Structure.trend === 'UPTREND' && technical.h1Structure.trend === 'UPTREND'
+        ? 'BUY'
+        : technical.h4Structure.trend === 'DOWNTREND' && technical.h1Structure.trend === 'DOWNTREND'
+          ? 'SELL'
+          : null;
+    const preNewsVwapEval = preNewsH4H1Side
+      ? evaluateVwapLocation({
+          side: preNewsH4H1Side,
+          price: preNewsH4H1Side === 'BUY' ? input.tick.ask : input.tick.bid,
+          atr14: technical.atr14,
+          context: technical.vwapContext,
+        })
+      : null;
+    const preNewsMicroCheck = preNewsH4H1Side
+      ? this.tickAnalyzer.evaluateDirection(preNewsH4H1Side, tickMicrostructure)
+      : null;
+
+    const preNews = evaluatePreNewsPositioning({
+      activePreNewsEvents: calendar.isPreNewsPositioning
+        ? calendar.activePreNewsPositioningEvents
+        : [],
+      tick: input.tick,
+      technical,
+      tickMicrostructure,
+      overextension: baseOverextension,
+      vwapEvaluation: preNewsVwapEval,
+      microCheck: preNewsMicroCheck,
+      maxSpreadPoints: input.maxSpreadPoints,
+      nowMs,
+    });
+
     // Asymmetric News Guard Phase 2: Post-News Continuation (T+5m to T+30m)
     const postNews = evaluatePostNewsContinuation({
       activePostNewsEvents: calendar.isPostNewsWindow ? calendar.activePostNewsEvents : [],
@@ -551,43 +600,114 @@ export class DecisionValidator {
           }
         : baseOverextension;
 
-    // Hard Guardrail #1: Asymmetric 2-Phase News Guard & Rollover Blackout
+    // Compact News Guard (Tier-2 Moderate): post-release spread normalization check (T+5m..T+15m)
+    const tier2SpreadIssue: string | null = (() => {
+      if (
+        !calendar.isTier2PostReleaseSpreadGuard ||
+        calendar.activeTier2PostReleaseEvents.length === 0
+      ) {
+        return null;
+      }
+      const ev = calendar.activeTier2PostReleaseEvents[0];
+      const dynamicLimit =
+        tickMicrostructure.medianSpreadPoints > 0 && tickMicrostructure.sampleCount >= 3
+          ? roundPrice(
+              tickMicrostructure.medianSpreadPoints *
+                STRATEGY_CONFIG.newsGuard.postNewsMaxMedianSpreadRatio,
+              1
+            )
+          : input.maxSpreadPoints;
+      if (input.tick.spreadPoints > input.maxSpreadPoints) {
+        return `Spread pasca-rilis ${ev.title} masih lebar (${input.tick.spreadPoints} > ${input.maxSpreadPoints} pts)`;
+      }
+      if (
+        tickMicrostructure.sampleCount >= 3 &&
+        tickMicrostructure.medianSpreadPoints > 0 &&
+        input.tick.spreadPoints > dynamicLimit
+      ) {
+        return `Spread pasca-rilis ${ev.title} ${input.tick.spreadPoints} pts > 1.5x median (${tickMicrostructure.medianSpreadPoints} pts)`;
+      }
+      if (tickMicrostructure.isSpreadAnomaly) {
+        return tickMicrostructure.spreadAnomalyReason ?? `Spread anomaly pasca-rilis ${ev.title}`;
+      }
+      return null;
+    })();
+
+    // Hard Guardrail #1: Hybrid 4-Phase (Tier-1) & Compact Guard (Tier-2) + Rollover Blackout
+    const onlyTier2Blackout =
+      calendar.activeBlackoutEvents.length > 0 &&
+      calendar.activeBlackoutEvents.every((e) => resolveEventTier(e) === 'TIER2_MODERATE');
+    const blackoutWindowTag = onlyTier2Blackout ? 'Compact Guard T-10m s/d T+5m' : 'T-15m s/d T+5m';
+
     const gate1Calendar: GateStatus = calendar.isBlackout
       ? {
           passed: false,
           title: '1. Kalender & Sesi',
-          detail: `NEWS_BLACKOUT: ${calendar.activeBlackoutEvents.map((e) => e.title).join(', ')} (T-15m s/d T+5m)`,
+          detail: `NEWS_BLACKOUT: ${calendar.activeBlackoutEvents.map((e) => e.title).join(', ')} (${blackoutWindowTag})`,
         }
-      : session.isBlackout
+      : calendar.isPreNewsCutoff
         ? {
             passed: false,
             title: '1. Kalender & Sesi',
-            detail: session.detail,
+            detail: (() => {
+              const ev = calendar.activePreNewsCutoffEvents[0];
+              const minsLeft = ev ? Math.max(1, Math.round((ev.timeMs - nowMs) / 60_000)) : 0;
+              return `PRE_NEWS_CUTOFF: Terlalu dekat dengan rilis ${ev?.title ?? 'USD News'} dalam ${minsLeft} menit`;
+            })(),
           }
-        : calendar.isPostNewsWindow
+        : tier2SpreadIssue
           ? {
-              passed: postNews.triggered,
+              passed: false,
               title: '1. Kalender & Sesi',
-              detail: postNews.triggered
-                ? `⚡ POST-NEWS MOMENTUM (${postNews.eventTitle ?? 'USD News'}): Spread aman & breakout M5 terkonfirmasi`
-                : `⚡ POST-NEWS MOMENTUM DITAHAN: ${postNews.rejectReason ?? 'Syarat keamanan pasca-berita belum terpenuhi'}`,
+              detail: tier2SpreadIssue,
             }
-          : {
-              passed: true,
-              title: '1. Kalender & Sesi',
-              detail: `${session.displayLabel} (${session.wibClock}) | News Aman (${calendar.todaysHighImpactUsdEvents.length} event USD hari ini)`,
-            };
+          : session.isBlackout
+            ? {
+                passed: false,
+                title: '1. Kalender & Sesi',
+                detail: session.detail,
+              }
+            : calendar.isPostNewsWindow
+              ? {
+                  passed: postNews.triggered,
+                  title: '1. Kalender & Sesi',
+                  detail: postNews.triggered
+                    ? `⚡ POST-NEWS MOMENTUM (${postNews.eventTitle ?? 'USD News'}): Spread aman & breakout M5 terkonfirmasi`
+                    : `⚡ POST-NEWS MOMENTUM DITAHAN: ${postNews.rejectReason ?? 'Syarat keamanan pasca-berita belum terpenuhi'}`,
+                }
+              : calendar.isPreNewsPositioning
+                ? {
+                    passed: true,
+                    title: '1. Kalender & Sesi',
+                    detail: (() => {
+                      const ev = calendar.activePreNewsPositioningEvents[0];
+                      const minsLeft = ev
+                        ? Math.max(1, Math.round((ev.timeMs - nowMs) / 60_000))
+                        : 0;
+                      return `${session.displayLabel} (${session.wibClock}) | PRE-NEWS POSITIONING (${ev?.title ?? 'USD News'} dalam ${minsLeft} menit)`;
+                    })(),
+                  }
+                : {
+                    passed: true,
+                    title: '1. Kalender & Sesi',
+                    detail: `${session.displayLabel} (${session.wibClock}) | News Normal (${calendar.todaysHighImpactUsdEvents.length} event USD hari ini)`,
+                  };
 
-    // Tier 1 Swing Eligibility Check (disabled during Phase 2 Post-News Window so strict post-news checks govern)
+    // Tier 1 Swing Eligibility Check (disabled during active Pre-News / Cutoff / Post-News / Tier-2 spread hold)
+    const isStandardWindow =
+      !calendar.isBlackout &&
+      !calendar.isPreNewsCutoff &&
+      !calendar.isPostNewsWindow &&
+      !calendar.isPreNewsPositioning &&
+      !tier2SpreadIssue;
+
     const tier1TrendValid =
       technical.overallStructure === 'UPTREND' || technical.overallStructure === 'DOWNTREND';
     const tier1FundOpposed =
       (technical.overallStructure === 'UPTREND' && fundamental.score <= -2) ||
       (technical.overallStructure === 'DOWNTREND' && fundamental.score >= 2);
     const tier1Direction: SignalSide | null =
-      !calendar.isPostNewsWindow && tier1TrendValid && !tier1FundOpposed
-        ? technical.candidateSide
-        : null;
+      isStandardWindow && tier1TrendValid && !tier1FundOpposed ? technical.candidateSide : null;
 
     // Rule 1: Early Impulse Breakout Detector (TIER 2B — Momentum Expansion)
     const earlyImpulse = evaluateEarlyImpulseBreakout({
@@ -634,17 +754,16 @@ export class DecisionValidator {
       overextension.blockedSide === tier1Direction;
 
     const tier1Passed =
-      !calendar.isBlackout &&
-      !calendar.isPostNewsWindow &&
+      isStandardWindow &&
       !session.isBlackout &&
       !tier1Overextended &&
       tier1Direction !== null &&
       tier1Risk !== null &&
       tier1Risk.passed;
 
-    // Tier 2B & Tier 2 Intraday Momentum Check (Balanced Mode when Tier 1 does not trigger)
+    // Tier 2B & Tier 2 Intraday Momentum Check (Balanced Mode when Tier 1 does not trigger in standard window)
     const tier2Side =
-      strategyMode === 'balanced' && !tier1Passed && !calendar.isPostNewsWindow
+      strategyMode === 'balanced' && !tier1Passed && isStandardWindow
         ? technical.tier2Direction
         : null;
 
@@ -698,9 +817,71 @@ export class DecisionValidator {
       } else if (postNews.side) {
         evaluatedSide = postNews.side;
       }
+    } else if (calendar.isPreNewsCutoff || calendar.isBlackout) {
+      // Phase 1A Pre-News Cutoff (T-45m..T-15m) & Phase 1B News Blackout (T-15m..T+5m): block all new entries
+      tier = null;
+    } else if (calendar.isPreNewsPositioning) {
+      // Phase 0 Pre-News Early Positioning (T-180m..T-45m): strict trend + VWAP + S/R or Sweep + Conviction, 0.5% risk, RRR >= 1:2
+      const preNewsRiskPct =
+        input.riskPercent >= 1.0
+          ? Math.min(this.preNewsRiskPercent, roundPrice(input.riskPercent * 0.5, 2))
+          : Math.min(this.preNewsRiskPercent, input.riskPercent);
+
+      if (!session.isBlackout && preNews.triggered && preNews.side) {
+        const pnPosSide = preNews.side;
+        const pnPosRisk = validateTradeRisk({
+          side: pnPosSide,
+          bid: input.tick.bid,
+          ask: input.tick.ask,
+          spreadPoints: input.tick.spreadPoints,
+          maxSpreadPoints: input.maxSpreadPoints,
+          atr14: technical.atr14,
+          supportLevel: preNews.suggestedSupportLevel,
+          resistanceLevel: preNews.suggestedResistanceLevel,
+          equityUsd: input.equityUsd,
+          riskPercent: preNewsRiskPct,
+          pointSize: input.pointSize,
+          contractSize: input.contractSize,
+          minLot: input.minLot,
+          maxLot: input.maxLot,
+          lotStep: input.lotStep,
+          minRequiredRrr: STRATEGY_CONFIG.newsGuard.preNewsMinRrr,
+        });
+
+        evaluatedSide = pnPosSide;
+        effectiveRiskPercent = preNewsRiskPct;
+        risk = pnPosRisk;
+        isCounterTrendD1 =
+          (pnPosSide === 'SELL' && technical.d1Structure.trend === 'UPTREND') ||
+          (pnPosSide === 'BUY' && technical.d1Structure.trend === 'DOWNTREND');
+        if (pnPosRisk.passed) {
+          tier = 'PRE_NEWS_POSITIONING';
+        }
+      } else if (preNews.side) {
+        evaluatedSide = preNews.side;
+        effectiveRiskPercent = preNewsRiskPct;
+        risk = validateTradeRisk({
+          side: preNews.side,
+          bid: input.tick.bid,
+          ask: input.tick.ask,
+          spreadPoints: input.tick.spreadPoints,
+          maxSpreadPoints: input.maxSpreadPoints,
+          atr14: technical.atr14,
+          supportLevel: preNews.suggestedSupportLevel,
+          resistanceLevel: preNews.suggestedResistanceLevel,
+          equityUsd: input.equityUsd,
+          riskPercent: preNewsRiskPct,
+          pointSize: input.pointSize,
+          contractSize: input.contractSize,
+          minLot: input.minLot,
+          maxLot: input.maxLot,
+          lotStep: input.lotStep,
+          minRequiredRrr: STRATEGY_CONFIG.newsGuard.preNewsMinRrr,
+        });
+      }
     } else if (
+      isStandardWindow &&
       strategyMode === 'balanced' &&
-      !calendar.isBlackout &&
       !session.isBlackout &&
       earlyImpulse.triggered &&
       earlyImpulse.side
@@ -914,6 +1095,9 @@ export class DecisionValidator {
     if (tier === 'TIER_1_SWING') {
       gate2Passed = true;
       gate2Detail = `Tier 1 Swing: D1 (${technical.d1Structure.trend}) & H4 (${technical.h4Structure.trend}) searah | Fundamental: ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
+    } else if (tier === 'PRE_NEWS_POSITIONING') {
+      gate2Passed = true;
+      gate2Detail = `⏳ PRE-NEWS POSITIONING (H4 & H1 ${technical.h4Structure.trend}, Risk ${effectiveRiskPercent}%): ${preNews.eventTitle ?? 'USD News'} | Fund ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
     } else if (tier === 'TIER_2C_POST_NEWS') {
       gate2Passed = true;
       gate2Detail = `⚡ POST-NEWS MOMENTUM (M5, Risk ${effectiveRiskPercent}%): ${postNews.eventTitle ?? 'USD News'} | Fund ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`;
@@ -924,6 +1108,12 @@ export class DecisionValidator {
       gate2Passed = true;
       const counterTag = isCounterTrendD1 ? ' | ⚠️ COUNTER-TREND D1' : '';
       gate2Detail = `Tier 2 Intraday: D1 ${technical.d1Structure.trend} | H4 ${technical.h4Structure.trend} | H1 ${technical.h1Structure.trend} | Fund ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3${counterTag}`;
+    } else if (calendar.isPreNewsPositioning) {
+      gate2Passed = preNewsH4H1Side !== null;
+      gate2Detail =
+        preNewsH4H1Side !== null
+          ? `Pre-News: H4 & H1 searah ${technical.h4Structure.trend} | Fundamental ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`
+          : `Pre-News ditahan: H4 (${technical.h4Structure.trend}) & H1 (${technical.h1Structure.trend}) belum searah`;
     } else if (technical.overallStructure === 'STRUCTURE_UNCLEAR') {
       gate2Detail = `Konflik struktur D1 (${technical.d1Structure.trend}) vs H4 (${technical.h4Structure.trend}) | H1 (${technical.h1Structure.trend}) | Mode ${strategyMode.toUpperCase()}`;
     } else if (tier1FundOpposed) {
@@ -952,14 +1142,17 @@ export class DecisionValidator {
         ? technical.passed
         : tier === 'TIER_2_INTRADAY' ||
           tier === 'TIER_2B_EARLY_IMPULSE' ||
-          tier === 'TIER_2C_POST_NEWS');
+          tier === 'TIER_2C_POST_NEWS' ||
+          tier === 'PRE_NEWS_POSITIONING');
 
     let gate3RejectDetail =
       retestPlan
         ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
-        : calendar.isPostNewsWindow && !postNews.triggered && postNews.rejectReason
-          ? postNews.rejectReason
-          : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
+        : calendar.isPreNewsPositioning && !preNews.triggered && preNews.rejectReason
+          ? preNews.rejectReason
+          : calendar.isPostNewsWindow && !postNews.triggered && postNews.rejectReason
+            ? postNews.rejectReason
+            : technical.failedReasons[0] ?? 'Entry point S/R + Candlestick + RSI belum terpenuhi';
     if (overextensionGateBlocked && overextension.banner) {
       gate3RejectDetail = overextension.banner;
     } else if (technical.volatilityRegime.isDeadMarket) {
@@ -977,11 +1170,13 @@ export class DecisionValidator {
           detail:
             tier === 'TIER_1_SWING'
               ? technical.summary
-              : tier === 'TIER_2C_POST_NEWS'
-                ? postNews.reasons.join(' | ')
-                : tier === 'TIER_2B_EARLY_IMPULSE'
-                  ? earlyImpulse.reasons.join(' | ')
-                  : technical.tier2Reasons.join(' | ') || technical.summary,
+              : tier === 'PRE_NEWS_POSITIONING'
+                ? preNews.reasons.join(' | ')
+                : tier === 'TIER_2C_POST_NEWS'
+                  ? postNews.reasons.join(' | ')
+                  : tier === 'TIER_2B_EARLY_IMPULSE'
+                    ? earlyImpulse.reasons.join(' | ')
+                    : technical.tier2Reasons.join(' | ') || technical.summary,
         }
       : {
           passed: false,
@@ -991,7 +1186,10 @@ export class DecisionValidator {
 
     // Gate 4 Diagnostic Status
     const minRrrRequired = tier === 'TIER_2_INTRADAY' ? 1.5 : 2.0;
-    const spreadGuardPassed = !tickMicrostructure.isSpreadAnomaly;
+    const spreadGuardPassed =
+      !tickMicrostructure.isSpreadAnomaly &&
+      !tier2SpreadIssue &&
+      (!calendar.isPreNewsPositioning || preNews.spreadOk);
     const gate4Risk: GateStatus = risk
       ? risk.passed && !isOverextended && !overextensionGateBlocked && spreadGuardPassed
         ? {
@@ -1002,13 +1200,18 @@ export class DecisionValidator {
         : {
             passed: false,
             title: '4. Risk & Spread',
-            detail: !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
-              ? tickMicrostructure.spreadAnomalyReason
-              : overextensionGateBlocked && overextension.banner
-                ? overextension.banner
-                : isOverextended && risk.passed
-                  ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
-                  : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
+            detail:
+              tier2SpreadIssue
+                ? tier2SpreadIssue
+                : !spreadGuardPassed && calendar.isPreNewsPositioning && preNews.rejectReason
+                  ? preNews.rejectReason
+                  : !spreadGuardPassed && tickMicrostructure.spreadAnomalyReason
+                    ? tickMicrostructure.spreadAnomalyReason
+                    : overextensionGateBlocked && overextension.banner
+                      ? overextension.banner
+                      : isOverextended && risk.passed
+                        ? `Anti-chasing: entry langsung terlalu jauh dari S/R (tunggu retest agar RRR optimal)`
+                        : risk.rejectReason ?? `Spread ${risk.spreadPoints} pts / RRR 1:${risk.rrr.toFixed(2)}`,
           }
       : {
           passed: false,
@@ -1028,6 +1231,8 @@ export class DecisionValidator {
     const requiredScore = getRequiredScoreForSession(session, strategyMode);
     const hardGuardrailsOk =
       !calendar.isBlackout &&
+      !calendar.isPreNewsCutoff &&
+      !tier2SpreadIssue &&
       !session.isBlackout &&
       !technical.volatilityRegime.isDeadMarket &&
       !tickMicrostructure.isSpreadAnomaly &&
@@ -1039,6 +1244,41 @@ export class DecisionValidator {
       !isOverextended;
 
     if (
+      hardGuardrailsOk &&
+      evaluatedSide &&
+      risk &&
+      tier === 'PRE_NEWS_POSITIONING' &&
+      calendar.isPreNewsPositioning &&
+      preNews.triggered
+    ) {
+      decision = evaluatedSide;
+      decisionLabel =
+        evaluatedSide === 'BUY' ? 'PRE-NEWS POSITIONING BUY' : 'PRE-NEWS POSITIONING SELL';
+      const closedM15 =
+        input.m15Candles.length > 5 ? input.m15Candles.slice(0, -1) : input.m15Candles;
+      const lastClosedTime = closedM15[closedM15.length - 1]?.timeMs ?? nowMs;
+      signal = {
+        symbol: input.symbol,
+        timeframe: 'M15',
+        side: evaluatedSide,
+        entry: risk.entry,
+        stopLoss: risk.stopLoss,
+        takeProfit1: risk.takeProfit1,
+        takeProfit2: risk.takeProfit2,
+        rrr: risk.rrr,
+        recommendedLot: risk.recommendedLot,
+        spread: input.tick.spreadPoints,
+        reasons: [
+          `⏳ SETUP: PRE-NEWS EARLY POSITIONING (RISK ${effectiveRiskPercent}%)`,
+          ...preNews.reasons,
+          ...fundamental.reasons,
+          `Confluence Score: ${confluenceScore.total}/100`,
+          `Kalender: ${calendar.status}`,
+        ],
+        timestampWib,
+        candleTimeMs: lastClosedTime,
+      };
+    } else if (
       hardGuardrailsOk &&
       evaluatedSide &&
       risk &&
@@ -1162,7 +1402,7 @@ export class DecisionValidator {
         }
       }
     } else if (
-      !calendar.isBlackout &&
+      isStandardWindow &&
       !session.isBlackout &&
       !technical.volatilityRegime.isDeadMarket &&
       !tickMicrostructure.isSpreadAnomaly &&
@@ -1195,6 +1435,7 @@ export class DecisionValidator {
       vwapEvaluation,
       overextension,
       earlyImpulse,
+      preNews,
       postNews,
       risk,
       signal,
@@ -1311,12 +1552,15 @@ export class DecisionValidator {
         blackoutAlertMessage,
         retestAlertMessage,
         overextendedAlertMessage,
-        suppressedReason:
-          validation.overextension.isOverextended && validation.overextension.banner
-            ? validation.overextension.banner
-            : validation.decision === 'WAIT_RETEST'
-              ? `WAIT RETEST zona ${validation.retestPlan?.zoneLow.toFixed(2)}-${validation.retestPlan?.zoneHigh.toFixed(2)}`
-              : `Skor ${validation.confluenceScore.total}/100 belum memenuhi syarat entry`,
+        suppressedReason: !validation.gate1Calendar.passed
+          ? validation.gate1Calendar.detail
+          : validation.calendar.isPreNewsPositioning && validation.preNews.rejectReason
+            ? validation.preNews.rejectReason
+            : validation.overextension.isOverextended && validation.overextension.banner
+              ? validation.overextension.banner
+              : validation.decision === 'WAIT_RETEST'
+                ? `WAIT RETEST zona ${validation.retestPlan?.zoneLow.toFixed(2)}-${validation.retestPlan?.zoneHigh.toFixed(2)}`
+                : `Skor ${validation.confluenceScore.total}/100 belum memenuhi syarat entry`,
       };
     }
 
@@ -1354,6 +1598,24 @@ export class DecisionValidator {
     this.lastEvaluatedCandleTimeMs = triggerCandleTimeMs;
     this.lastSignalEmittedAtMs = nowMs;
     this.persistGuardState();
+
+    if (
+      validation.tier === 'PRE_NEWS_POSITIONING' &&
+      validation.preNews.eventTimeMs !== null &&
+      validation.preNews.eventTitle
+    ) {
+      const eventKey = validation.preNews.eventId ?? String(validation.preNews.eventTimeMs);
+      this.stateStore?.insertPreNewsSignal({
+        id: `${eventKey}:${validation.signal.candleTimeMs}:${validation.signal.side}`,
+        eventTitle: validation.preNews.eventTitle,
+        eventTimeUtcMs: validation.preNews.eventTimeMs,
+        direction: validation.signal.side,
+        entryPrice: validation.signal.entry,
+        stopLoss: validation.signal.stopLoss,
+        takeProfit1: validation.signal.takeProfit1,
+        createdAtMs: nowMs,
+      });
+    }
 
     return {
       validation,

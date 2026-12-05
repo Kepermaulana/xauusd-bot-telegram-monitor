@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { z } from 'zod';
+import { STRATEGY_CONFIG } from './strategyConfig.js';
 
 export type DataProviderType = 'mock' | 'metaapi' | 'mt5_bridge';
 export type TelegramTransportType = 'polling' | 'webhook';
@@ -34,6 +35,9 @@ export interface AppConfig {
   bridgeApiKey?: string;
   quickChartBaseUrl: string;
   newsBlackoutMinutes: number;
+  preNewsStartMinutes: number;
+  preNewsCutoffMinutes: number;
+  preNewsRiskPercent: number;
   dxyCacheMinutes: number;
   economicCalendarUrl: string;
 }
@@ -77,6 +81,23 @@ const envSchema = z.object({
   BRIDGE_API_KEY: z.string().optional(),
   QUICKCHART_BASE_URL: z.string().url().default('https://quickchart.io/chart'),
   NEWS_BLACKOUT_MINUTES: z.coerce.number().int().min(5).max(120).default(30),
+  PRE_NEWS_START_MINUTES: z.coerce
+    .number()
+    .int()
+    .min(60)
+    .max(360)
+    .default(STRATEGY_CONFIG.newsGuard.preNewsStartMinutes),
+  PRE_NEWS_CUTOFF_MINUTES: z.coerce
+    .number()
+    .int()
+    .min(15)
+    .max(180)
+    .default(STRATEGY_CONFIG.newsGuard.preNewsCutoffMinutes),
+  PRE_NEWS_RISK_PERCENT: z.coerce
+    .number()
+    .positive()
+    .max(5)
+    .default(STRATEGY_CONFIG.newsGuard.preNewsRiskPercent),
   DXY_CACHE_MINUTES: z.coerce.number().int().min(1).max(120).default(15),
   ECONOMIC_CALENDAR_URL: z
     .string()
@@ -156,6 +177,9 @@ export function loadConfig(rawEnv: NodeJS.ProcessEnv = process.env): AppConfig {
     bridgeApiKey: parsed.BRIDGE_API_KEY,
     quickChartBaseUrl: parsed.QUICKCHART_BASE_URL,
     newsBlackoutMinutes: parsed.NEWS_BLACKOUT_MINUTES,
+    preNewsStartMinutes: parsed.PRE_NEWS_START_MINUTES,
+    preNewsCutoffMinutes: parsed.PRE_NEWS_CUTOFF_MINUTES,
+    preNewsRiskPercent: parsed.PRE_NEWS_RISK_PERCENT,
     dxyCacheMinutes: parsed.DXY_CACHE_MINUTES,
     economicCalendarUrl: parsed.ECONOMIC_CALENDAR_URL,
   };

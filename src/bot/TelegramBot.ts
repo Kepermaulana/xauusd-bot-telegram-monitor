@@ -26,7 +26,7 @@ import { FeedHealthMonitor, isGoldMarketClosedWib } from '../providers/feedHealt
 import { IMarketDataProvider, MarketTick, Timeframe } from '../providers/IMarketDataProvider.js';
 import { BoundedTaskQueue } from '../queue/BoundedTaskQueue.js';
 import { MarketSnapshotService } from '../services/MarketSnapshotService.js';
-import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
+import type { PreNewsSignalRecord, SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { getErrorMessage } from '../utils/errors.js';
 import { createLogger } from '../utils/logger.js';
 import { formatWibTimestamp } from '../utils/time.js';
@@ -43,6 +43,7 @@ import {
   formatMacroMessage,
   formatModeMessage,
   formatNewsMessage,
+  formatPreNewsBreakEvenReminderMessage,
   formatPriceMessage,
   formatRiskMessage,
   formatSessionReminderMessage,
@@ -377,6 +378,22 @@ export class TelegramTradingBot {
       parse_mode: 'HTML',
       reply_markup: buildSessionReminderKeyboard(this.config.mt5WebTerminalUrl),
     });
+  }
+
+  public async sendPreNewsBreakEvenReminder(params: {
+    eventTitle: string;
+    eventTimeUtcMs: number;
+    signals: PreNewsSignalRecord[];
+    tick?: MarketTick;
+    nowMs?: number;
+  }): Promise<void> {
+    const htmlText = formatPreNewsBreakEvenReminderMessage(params);
+    await this.rateLimiter.runBypassingRateLimiter(() =>
+      this.bot.api.sendMessage(this.config.allowedTelegramChatId, htmlText, {
+        parse_mode: 'HTML',
+        reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
+      })
+    );
   }
 
   public async syncLiveMonitor(advisory: LiveAdvisory, forceNewMessage = false): Promise<void> {

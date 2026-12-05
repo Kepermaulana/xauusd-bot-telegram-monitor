@@ -12,6 +12,7 @@ import { EconomicCalendarService } from './engine/economicCalendar.js';
 import { evaluateFundamental } from './engine/fundamentalAnalyzer.js';
 import { buildLiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
+import { dispatchPendingPreNewsReminders } from './engine/preNewsPositioning.js';
 import { SessionReminderTracker } from './engine/sessionReminder.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
 import { TickMicrostructureAnalyzer } from './engine/tickMicrostructureAnalyzer.js';
@@ -53,6 +54,8 @@ async function bootstrap(): Promise<void> {
   const sessionReminderTracker = new SessionReminderTracker(stateStore);
   const calendarService = new EconomicCalendarService({
     feedUrl: config.economicCalendarUrl,
+    preNewsStartMinutes: config.preNewsStartMinutes,
+    preNewsCutoffMinutes: config.preNewsCutoffMinutes,
     blackoutMinutes: config.newsBlackoutMinutes,
   });
   const tickAnalyzer = new TickMicrostructureAnalyzer();
@@ -64,6 +67,7 @@ async function bootstrap(): Promise<void> {
     stateStore,
     tickAnalyzer,
     cooldownMinutes: config.signalCooldownMinutes,
+    preNewsRiskPercent: config.preNewsRiskPercent,
   });
   const dispatcher = new SignalDispatcher();
   const feedMonitor = new FeedHealthMonitor({
@@ -159,6 +163,24 @@ async function bootstrap(): Promise<void> {
       } catch (err) {
         logger.warn('Gagal mengirim pengingat sesi trading', { error: getErrorMessage(err) });
       }
+    }
+
+    try {
+      const dispatchedReminders = await dispatchPendingPreNewsReminders({
+        stateStore,
+        tick: tick ?? undefined,
+        sendReminder: (group) => bot.sendPreNewsBreakEvenReminder(group),
+      });
+      for (const group of dispatchedReminders) {
+        logger.info('Pengingat proteksi Pre-News (SL+ / Break-Even) terkirim ke Telegram', {
+          eventTitle: group.eventTitle,
+          signalCount: group.signals.length,
+        });
+      }
+    } catch (err) {
+      logger.warn('Gagal mengirim pengingat proteksi Pre-News (SL+ / Break-Even)', {
+        error: getErrorMessage(err),
+      });
     }
 
     if (!tick) {
