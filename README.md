@@ -7,7 +7,7 @@ Aplikasi pemantau chart **MT5 XAU/USD** secara real-time melalui **Telegram** (`
 ## Prasyarat Sistem
 - **Node.js `>= 22.0.0`** (dibutuhkan untuk modul bawaan `node:sqlite`).
 - **RAM VPS yang disarankan:**
-  - **1 GB RAM** (Linux Ubuntu/Debian) cukup untuk mode `DATA_PROVIDER=metaapi` atau `mock`.
+  - **1 GB RAM** (Linux Ubuntu/Debian) cukup untuk mode `DATA_PROVIDER=deriv`, `ctrader`, `metaapi`, atau `mock`.
   - **Minimal 2 GB RAM** (Windows VPS) disarankan jika menjalankan `DATA_PROVIDER=mt5_bridge` bersama aplikasi MetaTrader 5 Desktop.
 
 ---
@@ -22,18 +22,20 @@ Aplikasi pemantau chart **MT5 XAU/USD** secara real-time melalui **Telegram** (`
 ### 2. Perintah Telegram Tersedia
 - `/start` & `/help` — Menu interaktif inline keyboard & status sumber data.
 - `/analisa` — Analisa lengkap **4-Gate Decision Engine** (Kalender & Sesi, Tren & Fundamental, Konfirmasi M15/H1 + VWAP + Liquidity Sweep + Tick Microstructure, Risk & Spread) beserta Skor Confluence (`0–100`), Lot, SL, TP1, TP2, atau zona `WAIT RETEST`.
-- `/scalp` (alias `/scalping`) — Analisa & Sinyal **Scalping** (`M1` + `M5` + `M15` + VWAP + S/R Headroom + Tick Microstructure) dengan target default **TP `$10` / SL `$10`** (misal entry `3690` -> BUY TP `3700` / SL `3680`, atau SELL TP `3680` / SL `3700`) beserta proteksi berita, spread, RSI, & S/R.
+- `/scalp` (alias `/scalping`) — Analisa & Sinyal **Scalping** (`M1` + `M5` + `M15` + VWAP + S/R Headroom + Tick Microstructure) dengan target default **TP `$12` / SL `$12`** (misal entry `3690` -> BUY TP `3702` / SL `3678`, atau SELL TP `3678` / SL `3702`) beserta proteksi berita, spread, volatilitas, overextension, RSI, & S/R.
   - `/scalp on|off` — Aktifkan / matikan notifikasi auto-scalping.
-  - `/scalp set <tp_usd> [sl_usd]` — Ubah jarak TP & SL ($), atau `/scalp reset` untuk kembali ke `$10 / $10`.
+  - `/scalp set <tp_usd> [sl_usd]` (serta `/scalp tp <usd>` / `/scalp sl <usd>`) — Ubah jarak TP & SL ($), atau `/scalp reset` untuk kembali ke `$12 / $12`.
   - `/scalp test [buy|sell]` — Kirim simulasi notifikasi sinyal scalping.
+- `/forensic [HH:MM-HH:MM]` — Bedah forensik anatomi candle (`M1`/`M5`/`M15`), struktur pasar (VWAP, Asian H/L, H1 S/R, pre-midpoint sweep, BOS), DXY, & kalender ekonomi (default `20:20-20:40 WIB` / `15:20-15:40 MT5`).
 - `/mode [strict|balanced]` — Ganti mode strategi:
   - `balanced` *(default)*: Tier 1 Swing (`1.0%` risk, Min RRR `1:2.0`) + Tier 2 Intraday Momentum (`0.5%` risk, Min RRR `1:1.5`) + rencana `WAIT RETEST` Fib `38.2%–61.8%`.
   - `strict`: Hanya sinyal Tier 1 Swing saat `D1` & `H4` searah dengan RRR `>= 1:2.0`.
-- `/live [on|off]` — Live Monitor Real-Time yang mengedit satu pesan status secara berkala (`LIVE_UPDATE_INTERVAL_MS`).
+- `/live [on|off]` — Live Monitor Real-Time yang mengedit satu pesan status secara berkala (`LIVE_UPDATE_INTERVAL_MS`, default `15000` ms).
+- `/sesi` (alias `/session`) — Status & kontrol pengingat otomatis Sesi London (`14:30–17:00 WIB`) & Overlap London–New York (`19:30–22:30 WIB`) via `/sesi on|off|test [london|overlap]`.
 - `/price` (alias `/xau`) — Harga Bid/Ask, Spread, perubahan harian, Sesi aktif, Harga vs VWAP / PDH / PDL, Tick Speed & Tick Pressure, Trend H4 & H1, RSI(14), ATR(14), dan Support/Resistance terdekat.
 - `/chart [M1|M5|M15|H1|H4]` — Gambar candlestick chart via QuickChart.io (`AbortSignal.timeout`) dengan EMA, S/R, dan level setup.
 - `/feed` — Status koneksi feed (`HEALTHY`, `INITIALIZING`, `STALE_DISCONNECTED`, `MARKET_CLOSED`), latency, simbol aktif, dan spesifikasi kontrak broker.
-- `/news` — Jadwal berita High-Impact USD hari ini (WIB) & status `NEWS_BLACKOUT` (`±30` menit).
+- `/news` — Jadwal berita USD hari ini (Tier-1 & Tier-2, dalam WIB) & status **4-Phase Asymmetric News Guard**.
 - `/macro [fed|risk]` — Lihat/ubah konteks makro manual (`/macro fed hawkish|neutral|dovish`, `/macro risk normal|elevated`) yang digabung dengan korelasi DXY.
 - `/setalert <harga>`, `/alerts`, `/delalert <id>` — Price alert kustom (tersimpan permanen di SQLite).
 - `/risk <modal_usd> [risk_persen]` — Kalkulator lot XAU/USD berbasis ATR(14) & spesifikasi kontrak broker (mendukung akun Standard `100 oz/lot` maupun Cent).
@@ -54,13 +56,22 @@ Aplikasi pemantau chart **MT5 XAU/USD** secara real-time melalui **Telegram** (`
   - Deteksi *Liquidity Sweep* (`0.15–0.65 × ATR`) terhadap S/R H1/H4, PDH/PDL, dan Asian High/Low.
   - Filter pasar sepi (`ATR(14) M15 < 0.70 × SMA(ATR(14), 50)`) serta rasio *Candle Conviction* (`body/range >= 0.55` untuk Engulfing/Marubozu, `dominantWick/range >= 0.60` untuk Pin Bar/Hammer/Shooting Star).
   - *S/R Position Guarantee*: Support selalu berada `<= harga` dan Resistance selalu `>= harga` agar tidak terjadi S/R terbalik.
+- **Scalping Engine (`src/engine/scalpingEngine.ts` & `src/engine/scalpingConfigStore.ts`):**
+  - Validator khusus scalping multi-timeframe (`M1` + `M5` EMA `9/21/50` + `M15` + `H1`/`H4`) dengan target default `TP $12 / SL $12` (dapat diatur via `/scalp set`), guard spread (`<= 7.5%` dari TP & spread anomaly), blokir sesi `Late NY` & sinyal counter-H1 saat sesi Asian, cek *overextension*, RSI, S/R headroom, serta konfirmasi tick flow.
+- **4-Phase Asymmetric News Guard & Pre-News Positioning (`src/engine/preNewsPositioning.ts`, `src/engine/economicCalendar.ts`):**
+  - Mempromosikan berita USD sensitif emas ke `TIER1_HIGH` (`NFP`, `CPI`, `Core PCE`, `PPI`, `FOMC`, `Powell`, `Retail Sales`, `GDP`, `ISM`, dll.) dan `TIER2_MODERATE` (`UoM`, `ADP`, `JOLTS`, `CB Consumer Confidence`).
+  - Mendukung *Pre-News Positioning* (`T-180` s/d `T-45` menit, risk `0.5%`, Min RRR `1:2.0`, pengingat Break-Even `T-15` s/d `T-5` menit), jendela blackout rilis (`T-15..T+5` Tier-1 / `T-10..T+5` Tier-2), dan evaluasi *Post-News Continuation*.
+- **Early Impulse Breakout & Overextension Guard (`src/engine/impulseBreakout.ts`):**
+  - Deteksi momentum awal pasca-kompresi + sweep berlawanan dan pemblokiran *overextension* (`> 2.5 × H1 ATR` dari VWAP/session open).
+- **Forensic Analyzer & Session Reminders (`src/engine/forensicAnalyzer.ts`, `src/engine/sessionReminder.ts`, `src/utils/timeNormalizer.ts`):**
+  - Analisa forensik window candle lewat `/forensic` dan pengingat otomatis `Sesi London` (`14:30–17:00 WIB`) & `Overlap London–NY` (`19:30–22:30 WIB`) maksimal 1x/hari per window, dilengkapi dual timestamp **WIB (`Asia/Jakarta`) & MT5 Server (`UTC+2`)**.
 
 ### 4. Reliabilitas Produksi (VPS 1 GB RAM Friendly)
-- **SQLite WAL Persistence (`src/storage/SqliteStateStore.ts` -> `data/bot-state.db`):** Menyimpan price alerts, flag `/signal` & `/live`, `liveMessageId`, cooldown sinyal & `WAIT RETEST`, state `FeedHealthMonitor`, `/macro`, `/mode`, serta daftar `update_id` (idempotency TTL 24 jam).
-- **Rate Limiter & 429 Retry (`src/bot/telegramRateLimiter.ts`):** Priority queue keluar (memprioritaskan sinyal/alert di atas edit Live Monitor) dengan auto-retry HTTP `429` berbasis `parameters.retry_after`.
-- **Bounded Worker Queue (`src/queue/BoundedTaskQueue.ts`):** Membatasi eksekusi tugas berat (`/analisa`, `/chart`, `/signal test`) maksimal `2` job paralel (`maxQueueSize: 20`, timeout `20s`).
-- **Global Error & Timeout Guards:** Handler `unhandledRejection`, `uncaughtException`, `bot.catch`, timeout client Telegram `45s`, timeout QuickChart `8s`, timeout MT5 Bridge `10s`, serta *graceful shutdown* dengan drain polling loop.
-- **Semua Timestamp Menggunakan WIB (`Asia/Jakarta`).**
+- **SQLite WAL Persistence (`src/storage/SqliteStateStore.ts` -> `data/bot-state.db`):** Menyimpan price alerts, flag `/signal`, `/live`, `/scalp`, `/sesi`, konfigurasi `/scalp` (TP/SL), `liveMessageId`, cooldown sinyal & `WAIT RETEST`, state `FeedHealthMonitor`, tracking pre-news reminder, `/macro`, `/mode`, serta daftar `update_id` (idempotency TTL 24 jam).
+- **Rate Limiter 3-Tier & 429 Retry (`src/bot/telegramRateLimiter.ts`):** Antrean keluar 3 prioritas (`interactive` > `high` > `low`) sehingga respons perintah user tidak pernah terblokir oleh edit Live Monitor maupun antrean alert background, lengkap dengan auto-retry HTTP `429` berbasis `parameters.retry_after` dan backoff adaptif Live Monitor.
+- **Bounded Worker Queue (`src/queue/BoundedTaskQueue.ts`):** Membatasi eksekusi tugas berat (`/analisa`, `/scalp`, `/forensic`, `/chart`, `/signal test`) maksimal `2` job paralel (`maxQueueSize: 20`, timeout `20s`).
+- **Global Error & Timeout Guards:** Handler `unhandledRejection`, `uncaughtException`, `bot.catch`, pemulihan polling otomatis jika terjadi network glitch / `409 Conflict`, timeout client Telegram `45s`, timeout QuickChart `8s`, timeout MT5 Bridge `10s`, serta *graceful shutdown* dengan drain polling loop.
+- **Semua Timestamp Menggunakan WIB (`Asia/Jakarta`)** (serta tampilan dual WIB + MT5 Server `UTC+2` pada laporan analisis/forensik).
 
 ---
 
@@ -186,12 +197,16 @@ WEBHOOK_PATH=/telegram/webhook
 WEBHOOK_SECRET_TOKEN=ganti-secret-minimal-8-karakter
 ```
 
-### Verifikasi Koneksi Live Sebelum Menyalakan Bot
+### Verifikasi Koneksi Live & Skrip Diagnostik CLI
 Jalankan skrip diagnostik terminal (membaca `.env` Anda tanpa menyalakan Telegram bot):
 ```bash
 npm run verify:fbs
 ```
 Cocokkan **Bid / Ask / Spread** yang tampil di terminal dengan **MT5 Web Terminal** (`https://web.metatrader.app/terminal`). Setelah cocok, jalankan `npm run build && npm start` (atau `npm run pm2:restart`), lalu kirim `/feed` dan `/analisa` di Telegram untuk memastikan status `HEALTHY` dan simbol/contract size terbaca benar.
+
+Skrip utilitas lain yang tersedia di `package.json`:
+- `npm run forensic:window` — Menjalankan analisa forensik window candle langsung di CLI (`src/scripts/forensicCandleWindow.ts`).
+- `npm run validate:parity` — Memvalidasi konsistensi keputusan antara auto-signal, `/analisa`, dan `/live` di berbagai skenario (`src/scripts/validateDecisionParity.ts`).
 
 ---
 
@@ -222,24 +237,26 @@ npm run pm2:stop
 
 ```text
 src/
-├── bot/          # TelegramBot, formatters HTML, inline keyboards, rate limiter & webhook server
+├── bot/          # TelegramBot, formatters HTML, inline keyboards, rate limiter 3-tier & webhook server
 ├── chart/        # QuickChartService (candlestick PNG tanpa browser headless)
 ├── config/       # env.ts (Zod validation + READ_ONLY lock) & strategyConfig.ts
-├── engine/       # decisionValidator, scalpingEngine, scalpingConfigStore, technicalAnalyzer,
-│                 # fundamentalAnalyzer, liveAdvisory, tickMicrostructureAnalyzer, sessionFilter,
-│                 # economicCalendar, AlertManager, riskEngine, RiskCalculator, macroContextStore,
-│                 # strategyModeStore, TradeSignal
+├── engine/       # decisionValidator, decisionSimulator, scalpingEngine, scalpingConfigStore,
+│                 # technicalAnalyzer, fundamentalAnalyzer, liveAdvisory, forensicAnalyzer,
+│                 # impulseBreakout, preNewsPositioning, tickMicrostructureAnalyzer, sessionFilter,
+│                 # sessionReminder, economicCalendar, AlertManager, riskEngine, RiskCalculator,
+│                 # macroContextStore, strategyModeStore, TradeSignal
 ├── execution/    # ITradeExecutor & ReadOnlyNoOpExecutor (v1 no-op guard)
 ├── indicators/   # technical.ts (EMA/RSI/ATR/PA), srDetector.ts, vwapCalculator.ts
-├── providers/    # MetaApi, MT5 Bridge, Mock, DxyProvider, FeedHealthMonitor, symbolResolver
+├── providers/    # MetaApi, metaApiResourceLimiter, CTrader, Deriv, MT5 Bridge, Mock,
+│                 # DxyProvider, FeedHealthMonitor, symbolResolver
 ├── queue/        # BoundedTaskQueue (concurrency 2, max 20)
 ├── services/     # MarketSnapshotService (unified tick/candle/spec fetcher)
 ├── storage/      # SqliteStateStore (node:sqlite WAL mode -> data/bot-state.db)
-├── scripts/      # verifyFbsConnection.ts
-└── utils/        # logger.ts, time.ts (WIB), errors.ts
+├── scripts/      # verifyFbsConnection.ts, forensicCandleWindow.ts, validateDecisionParity.ts
+└── utils/        # logger.ts, time.ts (WIB), timeNormalizer.ts (WIB + MT5), errors.ts
 mql5/
 └── XAU_MonitorBridge.mq5
-tests/            # 15 suite Vitest (unit, integrasi & audit read-only)
+tests/            # 26 suite Vitest (125 test: unit, integrasi, parity & audit read-only)
 ```
 
 ---
