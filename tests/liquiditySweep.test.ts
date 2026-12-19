@@ -124,4 +124,39 @@ describe('Liquidity Sweep Detector, Candle Conviction & Volatility Regime', () =
     const healthy = evaluateVolatilityRegime([...new Array(50).fill(5.0)], 4.8);
     expect(healthy.isDeadMarket).toBe(false);
   });
+
+  it('rejects stale post-crash recovery bars and heavily directional breakdown candles as false Liquidity Sweeps', () => {
+    const atr14 = 4.6;
+    const support = 3642.82;
+
+    // Post-crash recovery: 20:35 already crashed & closed below 3642.82, then 20:40 opened below and recovered above
+    const recoveryAfterCrash: Candle[] = [
+      { timeMs: 1_797_600_900_000, open: 3638.42, high: 3641.99, low: 3634.57, close: 3641.56, volume: 0 },
+      { timeMs: 1_797_601_200_000, open: 3641.71, high: 3645.69, low: 3641.11, close: 3644.55, volume: 0 },
+    ];
+    expect(
+      detectLiquiditySweep({
+        candles: recoveryAfterCrash,
+        atr14,
+        supportLevels: [support],
+        resistanceLevels: [],
+        lookbackBars: 2,
+      }).confirmed
+    ).toBe(false);
+
+    // Heavy bearish breakdown candle later breached further beyond maxPen must not be flagged as Bullish Sweep
+    const heavyCrashThenDeeperLow: Candle[] = [
+      { timeMs: 1_797_600_600_000, open: 3650.98, high: 3651.46, low: 3636.83, close: 3638.33, volume: 0 },
+      { timeMs: 1_797_600_900_000, open: 3638.42, high: 3641.99, low: 3634.57, close: 3641.56, volume: 0 },
+    ];
+    expect(
+      detectLiquiditySweep({
+        candles: heavyCrashThenDeeperLow,
+        atr14,
+        supportLevels: [3638.09],
+        resistanceLevels: [],
+        lookbackBars: 2,
+      }).confirmed
+    ).toBe(false);
+  });
 });

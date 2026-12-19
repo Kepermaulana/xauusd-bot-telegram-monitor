@@ -46,6 +46,20 @@ export interface AccountSnapshot {
   updatedAtMs: number;
 }
 
+export interface ProviderResourceUsage {
+  mode: string;
+  callsLastMinute: number;
+  maxCallsPerMinute: number;
+  callsLastHour: number;
+  maxCallsPerHour: number;
+  callsToday: number;
+  maxCallsPerDay: number;
+  cacheHits: number;
+  cooldownRemainingSec: number;
+  total429Count: number;
+  weekendUndeployed?: boolean;
+}
+
 /**
  * Strictly read-only market data interface.
  * Implementations MUST NEVER expose order execution or position mutation methods.
@@ -60,6 +74,9 @@ export interface IMarketDataProvider {
   getExternalCandles?(symbol: string, timeframe: Timeframe, count: number): Promise<Candle[]>;
   getActiveSymbol?(): string;
   getSymbolSpecification?(): SymbolSpecification;
+  getResourceUsage?(): ProviderResourceUsage;
+  onMarketScheduleCheck?(nowMs?: number): Promise<void>;
+  reconnectIfNeeded?(): Promise<boolean>;
   isHealthy(): boolean;
 }
 

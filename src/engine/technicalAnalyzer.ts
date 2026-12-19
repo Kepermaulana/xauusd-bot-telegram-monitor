@@ -208,35 +208,49 @@ export function isRsiValidForSell(currRsi: number, prevRsi: number | null): bool
   return exitingOverbought || healthyPullback;
 }
 
-function detectBreakOfStructure(closedM15: Candle[]): BreakOfStructureResult {
-  if (closedM15.length < 10) {
-    return { direction: null, brokenLevel: null, detail: 'Belum ada BoS M15' };
+export function detectBreakOfStructure(
+  closedCandles: Candle[],
+  tfLabel = 'M15',
+  options?: { requireFreshCross?: boolean }
+): BreakOfStructureResult {
+  if (closedCandles.length < 10) {
+    return { direction: null, brokenLevel: null, detail: `Belum ada BoS ${tfLabel}` };
   }
 
-  const lastClosed = closedM15[closedM15.length - 1];
-  const prior = closedM15.slice(0, -1);
+  const requireFreshCross = options?.requireFreshCross ?? false;
+  const lastClosed = closedCandles[closedCandles.length - 1];
+  const prevClosed = closedCandles[closedCandles.length - 2];
+  const prior = closedCandles.slice(0, -1);
   const { swingHighs, swingLows } = detectSwingPoints(prior, 2, 2);
 
   const recentLow = swingLows[swingLows.length - 1];
   const recentHigh = swingHighs[swingHighs.length - 1];
 
-  if (recentLow && lastClosed.close < recentLow.price) {
+  if (
+    recentLow &&
+    lastClosed.close < recentLow.price &&
+    (!requireFreshCross || prevClosed.close >= recentLow.price)
+  ) {
     return {
       direction: 'SELL',
       brokenLevel: recentLow.price,
-      detail: `BoS Bearish M15 (close ${lastClosed.close.toFixed(2)} < swing low ${recentLow.price.toFixed(2)})`,
+      detail: `BoS Bearish ${tfLabel} (close ${lastClosed.close.toFixed(2)} < swing low ${recentLow.price.toFixed(2)})`,
     };
   }
 
-  if (recentHigh && lastClosed.close > recentHigh.price) {
+  if (
+    recentHigh &&
+    lastClosed.close > recentHigh.price &&
+    (!requireFreshCross || prevClosed.close <= recentHigh.price)
+  ) {
     return {
       direction: 'BUY',
       brokenLevel: recentHigh.price,
-      detail: `BoS Bullish M15 (close ${lastClosed.close.toFixed(2)} > swing high ${recentHigh.price.toFixed(2)})`,
+      detail: `BoS Bullish ${tfLabel} (close ${lastClosed.close.toFixed(2)} > swing high ${recentHigh.price.toFixed(2)})`,
     };
   }
 
-  return { direction: null, brokenLevel: null, detail: 'Belum ada Break of Structure M15' };
+  return { direction: null, brokenLevel: null, detail: `Belum ada Break of Structure ${tfLabel}` };
 }
 
 function detectImpulseDisplacement(
@@ -439,6 +453,7 @@ export function detectLiquiditySweep(params: {
   atr14: number;
   supportLevels: number[];
   resistanceLevels: number[];
+  lookbackBars?: number;
 }): LiquiditySweepResult {
   const { candles, atr14, supportLevels, resistanceLevels } = params;
   const empty: LiquiditySweepResult = {
@@ -455,36 +470,78 @@ export function detectLiquiditySweep(params: {
 
   const minPen = atr14 * STRATEGY_CONFIG.liquiditySweep.minSweepAtrMultiplier;
   const maxPen = atr14 * STRATEGY_CONFIG.liquiditySweep.maxSweepAtrMultiplier;
-  const latest = candles[candles.length - 1];
-  const prev = candles.length >= 2 ? candles[candles.length - 2] : null;
-  const probeCandles = prev ? [latest, prev] : [latest];
+  const probeCount = Math.max(1, Math.min(candles.length, params.lookbackBars ?? 2));
+  const startIndex = candles.length - probeCount;
+  const priorCloseTol = atr14 * 0.05;
 
-  for (const c of probeCandles) {
+  for (let i = candles.length - 1; i >= startIndex; i--) {
+    const c = candles[i];
+    const prevBar = i > 0 ? candles[i - 1] : null;
     for (const lvl of supportLevels) {
       const penetration = lvl - c.low;
-      if (penetration >= minPen && penetration <= maxPen && c.close > lvl && latest.close > lvl) {
-        const penUsd = roundPrice(penetration, 2);
-        return {
-          confirmed: true,
-          side: 'BUY',
-          sweptLevel: lvl,
-          penetrationUsd: penUsd,
-          detail: `Bullish Liquidity Sweep di bawah ${lvl.toFixed(2)} (-$${penUsd.toFixed(2)}) & tutup kembali di atas level`,
-        };
+      const priorHeldAbove =
+        prevBar === null || (prevBar.close >= lvl - priorCloseTol && lvl - prevBar.low <= maxPen);
+      const validOpenOrigin = c.open >= lvl - minPen;
+      const sweepDirectionCandleOk = c.close >= c.open - atr14 * 0.25;
+      if (
+        penetration >= minPen &&
+        penetration <= maxPen &&
+        c.close > lvl &&
+        priorHeldAbove &&
+        validOpenOrigin &&
+        sweepDirectionCandleOk
+      ) {
+        let heldAbove = true;
+        for (let j = i + 1; j < candles.length; j++) {
+          if (candles[j].close <= lvl || lvl - candles[j].low > maxPen) {
+            heldAbove = false;
+            break;
+          }
+        }
+        if (heldAbove) {
+          const penUsd = roundPrice(penetration, 2);
+          return {
+            confirmed: true,
+            side: 'BUY',
+            sweptLevel: lvl,
+            penetrationUsd: penUsd,
+            detail: `Bullish Liquidity Sweep di bawah ${lvl.toFixed(2)} (-$${penUsd.toFixed(2)}) & tutup kembali di atas level`,
+          };
+        }
       }
     }
 
     for (const lvl of resistanceLevels) {
       const penetration = c.high - lvl;
-      if (penetration >= minPen && penetration <= maxPen && c.close < lvl && latest.close < lvl) {
-        const penUsd = roundPrice(penetration, 2);
-        return {
-          confirmed: true,
-          side: 'SELL',
-          sweptLevel: lvl,
-          penetrationUsd: penUsd,
-          detail: `Bearish Liquidity Sweep di atas ${lvl.toFixed(2)} (+$${penUsd.toFixed(2)}) & tutup kembali di bawah level`,
-        };
+      const priorHeldBelow =
+        prevBar === null || (prevBar.close <= lvl + priorCloseTol && prevBar.high - lvl <= maxPen);
+      const validOpenOrigin = c.open <= lvl + minPen;
+      const sweepDirectionCandleOk = c.close <= c.open + atr14 * 0.25;
+      if (
+        penetration >= minPen &&
+        penetration <= maxPen &&
+        c.close < lvl &&
+        priorHeldBelow &&
+        validOpenOrigin &&
+        sweepDirectionCandleOk
+      ) {
+        let heldBelow = true;
+        for (let j = i + 1; j < candles.length; j++) {
+          if (candles[j].close >= lvl || candles[j].high - lvl > maxPen) {
+            heldBelow = false;
+            break;
+          }
+        }
+        if (heldBelow) {
+          const penUsd = roundPrice(penetration, 2);
+          return {
+            confirmed: true,
+            side: 'SELL',
+            sweptLevel: lvl,
+            penetrationUsd: penUsd,
+            detail: `Bearish Liquidity Sweep di atas ${lvl.toFixed(2)} (+$${penUsd.toFixed(2)}) & tutup kembali di bawah level`,
+          };
+        }
       }
     }
   }

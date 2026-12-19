@@ -103,4 +103,30 @@ describe('SessionReminderTracker & Telegram Formatting', () => {
       loadConfig({ ...baseEnv, SESSION_REMINDERS_ENABLED: 'false' }).sessionRemindersEnabled
     ).toBe(false);
   });
+
+  it('prevents concurrent duplicate session reminder delivery and applies failure retry cooldown', () => {
+    const store = new SqliteStateStore(':memory:');
+    const tracker = new SessionReminderTracker(store);
+    const londonTime = Date.parse('2026-12-16T07:35:00Z'); // 14:35 WIB
+
+    // First beginDelivery acquires the single-flight slot
+    const first = tracker.beginDelivery(londonTime, { retryCooldownMs: 120_000 });
+    expect(first?.window.id).toBe('LONDON_PRIME');
+
+    // Second concurrent call while first is still in-flight must return null
+    expect(tracker.beginDelivery(londonTime + 5_000, { retryCooldownMs: 120_000 })).toBeNull();
+
+    // After delivery failure, retries are suppressed for retryCooldownMs
+    tracker.markDeliveryFailed(first!.window.id, first!.dateKey, londonTime + 10_000);
+    expect(tracker.beginDelivery(londonTime + 30_000, { retryCooldownMs: 120_000 })).toBeNull();
+    expect(tracker.beginDelivery(londonTime + 129_000, { retryCooldownMs: 120_000 })).toBeNull();
+
+    // Once cooldown expires, retry succeeds; after markSent, no further reminders fire today
+    const retry = tracker.beginDelivery(londonTime + 131_000, { retryCooldownMs: 120_000 });
+    expect(retry?.window.id).toBe('LONDON_PRIME');
+    tracker.markSent(retry!.window.id, retry!.dateKey, londonTime + 132_000);
+    expect(tracker.beginDelivery(londonTime + 140_000, { retryCooldownMs: 120_000 })).toBeNull();
+
+    store.close();
+  });
 });

@@ -17,13 +17,15 @@ import { buildLiveAdvisoryFromValidation } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
 import { dispatchPendingPreNewsReminders } from './engine/preNewsPositioning.js';
 import { SessionReminderTracker } from './engine/sessionReminder.js';
+import { ScalpingConfigStore } from './engine/scalpingConfigStore.js';
+import { ScalpingValidator } from './engine/scalpingEngine.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
 import { TickMicrostructureAnalyzer } from './engine/tickMicrostructureAnalyzer.js';
 import { SignalDispatcher } from './engine/TradeSignal.js';
 import { ReadOnlyNoOpExecutor } from './execution/ReadOnlyNoOpExecutor.js';
 import { createMarketDataProvider } from './providers/createMarketDataProvider.js';
 import { DxyProvider } from './providers/dxyProvider.js';
-import { FeedHealthMonitor } from './providers/feedHealthMonitor.js';
+import { FeedHealthMonitor, isGoldMarketClosedWib } from './providers/feedHealthMonitor.js';
 import { MarketTick } from './providers/IMarketDataProvider.js';
 import { MarketSnapshotService } from './services/MarketSnapshotService.js';
 import { SqliteStateStore } from './storage/SqliteStateStore.js';
@@ -44,7 +46,7 @@ async function bootstrap(): Promise<void> {
 
   const stateStore = new SqliteStateStore();
   const executor = new ReadOnlyNoOpExecutor();
-  const provider = createMarketDataProvider(config);
+  const provider = createMarketDataProvider(config, stateStore);
   const chartService = new QuickChartService(config.quickChartBaseUrl);
   const alertManager = new AlertManager(stateStore);
   const dxyProvider = new DxyProvider({
@@ -54,6 +56,12 @@ async function bootstrap(): Promise<void> {
   });
   const macroStore = new MacroContextStore(undefined, stateStore);
   const strategyModeStore = new StrategyModeStore(undefined, stateStore);
+  const scalpingConfigStore = new ScalpingConfigStore({
+    stateStore,
+    defaultTpUsd: config.scalpTpUsd,
+    defaultSlUsd: config.scalpSlUsd,
+    migrateFromDisk: true,
+  });
   const sessionReminderTracker = new SessionReminderTracker(stateStore);
   const calendarService = new EconomicCalendarService({
     feedUrl: config.economicCalendarUrl,
@@ -71,6 +79,15 @@ async function bootstrap(): Promise<void> {
     tickAnalyzer,
     cooldownMinutes: config.signalCooldownMinutes,
     preNewsRiskPercent: config.preNewsRiskPercent,
+  });
+  const scalpingValidator = new ScalpingValidator({
+    dxyProvider,
+    macroStore,
+    calendarService,
+    scalpingConfigStore,
+    stateStore,
+    tickAnalyzer,
+    cooldownMinutes: config.scalpCooldownMinutes,
   });
   const dispatcher = new SignalDispatcher();
   const feedMonitor = new FeedHealthMonitor({
@@ -100,6 +117,8 @@ async function bootstrap(): Promise<void> {
     calendarService,
     feedMonitor,
     strategyModeStore,
+    scalpingConfigStore,
+    scalpingValidator,
     sessionReminderTracker,
     stateStore,
   });
@@ -118,37 +137,66 @@ async function bootstrap(): Promise<void> {
 
   let pollingInFlight = false;
   let isShuttingDown = false;
+  let lastPreNewsFailureAtMs = 0;
   const pollTimeoutMs = Math.max(config.pollIntervalMs * 3, 25_000);
 
   const runPollingCycle = async (): Promise<void> => {
+    if (provider.onMarketScheduleCheck) {
+      await provider.onMarketScheduleCheck(Date.now());
+    }
+
+    const marketClosed = isGoldMarketClosedWib();
     let tick: MarketTick | null = null;
-    if (provider.isHealthy()) {
-      try {
-        tick = await snapshotService.fetchTrackedTick();
-      } catch (err) {
-        logger.warn('Gagal mengambil tick live', { error: getErrorMessage(err) });
-      }
+    if (marketClosed) {
+      // Skip tick/candle polling during weekend closure to conserve provider resource quotas
     } else {
-      feedMonitor.recordFailure(`Provider ${provider.name} dalam status tidak sehat / belum ada tick`);
+      let healthy = provider.isHealthy();
+      if (!healthy && provider.reconnectIfNeeded) {
+        healthy = await provider.reconnectIfNeeded().catch((err) => {
+          logger.warn('Auto-reconnect provider gagal', {
+            provider: provider.name,
+            error: getErrorMessage(err),
+          });
+          return false;
+        });
+      }
+
+      if (healthy) {
+        try {
+          tick = await snapshotService.fetchTrackedTick();
+        } catch (err) {
+          logger.warn('Gagal mengambil tick live', { error: getErrorMessage(err) });
+        }
+      } else {
+        feedMonitor.recordFailure(`Provider ${provider.name} dalam status tidak sehat / belum ada tick`);
+      }
     }
 
     const feedEval = feedMonitor.evaluate();
     if (feedEval.shouldSendStaleAlert) {
-      await bot.sendFeedAlert(formatFeedStaleAlertMessage(feedEval));
-      logger.warn('Notifikasi feed stale terkirim ke Telegram', {
-        source: feedEval.source,
-        symbol: feedEval.symbol,
-        ageSeconds: feedEval.ageSeconds,
-      });
+      try {
+        await bot.sendFeedAlert(formatFeedStaleAlertMessage(feedEval));
+        logger.warn('Notifikasi feed stale terkirim ke Telegram', {
+          source: feedEval.source,
+          symbol: feedEval.symbol,
+          ageSeconds: feedEval.ageSeconds,
+        });
+      } catch (err) {
+        logger.warn('Gagal mengirim notifikasi feed stale', { error: getErrorMessage(err) });
+      }
     } else if (feedEval.shouldSendRecoveredAlert) {
-      await bot.sendFeedAlert(formatFeedRecoveredAlertMessage(feedEval));
-      logger.info('Notifikasi feed recovered terkirim ke Telegram', {
-        source: feedEval.source,
-        symbol: feedEval.symbol,
-      });
+      try {
+        await bot.sendFeedAlert(formatFeedRecoveredAlertMessage(feedEval));
+        logger.info('Notifikasi feed recovered terkirim ke Telegram', {
+          source: feedEval.source,
+          symbol: feedEval.symbol,
+        });
+      } catch (err) {
+        logger.warn('Gagal mengirim notifikasi feed recovered', { error: getErrorMessage(err) });
+      }
     }
 
-    const pendingSessionReminder = sessionReminderTracker.checkPendingReminder(Date.now(), {
+    const pendingSessionReminder = sessionReminderTracker.beginDelivery(Date.now(), {
       enabled: bot.isSessionRemindersEnabled(),
     });
     if (pendingSessionReminder) {
@@ -164,26 +212,33 @@ async function bootstrap(): Promise<void> {
           dateKey: pendingSessionReminder.dateKey,
         });
       } catch (err) {
+        sessionReminderTracker.markDeliveryFailed(
+          pendingSessionReminder.window.id,
+          pendingSessionReminder.dateKey
+        );
         logger.warn('Gagal mengirim pengingat sesi trading', { error: getErrorMessage(err) });
       }
     }
 
-    try {
-      const dispatchedReminders = await dispatchPendingPreNewsReminders({
-        stateStore,
-        tick: tick ?? undefined,
-        sendReminder: (group) => bot.sendPreNewsBreakEvenReminder(group),
-      });
-      for (const group of dispatchedReminders) {
-        logger.info('Pengingat proteksi Pre-News (SL+ / Break-Even) terkirim ke Telegram', {
-          eventTitle: group.eventTitle,
-          signalCount: group.signals.length,
+    if (Date.now() - lastPreNewsFailureAtMs >= 60_000) {
+      try {
+        const dispatchedReminders = await dispatchPendingPreNewsReminders({
+          stateStore,
+          tick: tick ?? undefined,
+          sendReminder: (group) => bot.sendPreNewsBreakEvenReminder(group),
+        });
+        for (const group of dispatchedReminders) {
+          logger.info('Pengingat proteksi Pre-News (SL+ / Break-Even) terkirim ke Telegram', {
+            eventTitle: group.eventTitle,
+            signalCount: group.signals.length,
+          });
+        }
+      } catch (err) {
+        lastPreNewsFailureAtMs = Date.now();
+        logger.warn('Gagal mengirim pengingat proteksi Pre-News (SL+ / Break-Even)', {
+          error: getErrorMessage(err),
         });
       }
-    } catch (err) {
-      logger.warn('Gagal mengirim pengingat proteksi Pre-News (SL+ / Break-Even)', {
-        error: getErrorMessage(err),
-      });
     }
 
     if (!tick) {
@@ -192,15 +247,23 @@ async function bootstrap(): Promise<void> {
 
     const triggeredAlerts = alertManager.evaluateTick(tick);
     for (const item of triggeredAlerts) {
-      await bot.sendTriggeredAlert(item);
+      try {
+        await bot.sendTriggeredAlert(item);
+      } catch (err) {
+        logger.warn('Gagal mengirim notifikasi price alert ke Telegram', {
+          alertId: item.alert.id,
+          error: getErrorMessage(err),
+        });
+      }
     }
 
-    if (!bot.isLiveMonitorEnabled() && !bot.isAutoSignalEnabled()) {
+    if (!bot.isLiveMonitorEnabled() && !bot.isAutoSignalEnabled() && !bot.isScalpingEnabled()) {
       return;
     }
 
     const snap = await snapshotService.fetchFullAnalysisSnapshot(tick);
     const shouldRunAutoSignal = bot.isAutoSignalEnabled() && !feedEval.signalBlocked;
+    const shouldRunAutoScalp = bot.isScalpingEnabled() && !feedEval.signalBlocked;
 
     let sharedValidation: DecisionValidationResult | null = null;
     let autoCheck: AutoSignalCheckResult | null = null;
@@ -232,6 +295,7 @@ async function bootstrap(): Promise<void> {
       });
     }
 
+    let cycleContextValidation: DecisionValidationResult | null = sharedValidation;
     if (bot.isLiveMonitorEnabled()) {
       const liveValidation =
         sharedValidation ??
@@ -253,6 +317,7 @@ async function bootstrap(): Promise<void> {
           maxLot: snap.spec.maxVolume,
           lotStep: snap.spec.volumeStep,
         }));
+      cycleContextValidation = liveValidation;
       const advisory = buildLiveAdvisoryFromValidation(liveValidation, {
         m15Candles: snap.m15,
         pointSize: snap.spec.pointSize,
@@ -261,31 +326,125 @@ async function bootstrap(): Promise<void> {
       await bot.syncLiveMonitor(advisory);
     }
 
+    if (shouldRunAutoScalp && snap.m5.length >= 22) {
+      const baseScalpInput = {
+        symbol: snap.spec.symbol,
+        tick: snap.tick,
+        m5Candles: snap.m5,
+        m15Candles: snap.m15,
+        h1Candles: snap.h1,
+        h4Candles: snap.h4,
+        d1Candles: snap.d1,
+        equityUsd: snap.equityUsd,
+        riskPercent: config.scalpRiskPercent,
+        pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
+        maxSpreadPoints: config.maxSpreadPoints,
+        contractSize: snap.spec.contractSize,
+        minLot: snap.spec.minVolume,
+        maxLot: snap.spec.maxVolume,
+        lotStep: snap.spec.volumeStep,
+        calendar: cycleContextValidation?.calendar,
+        fundamental: cycleContextValidation?.fundamental,
+        tickMicrostructure: cycleContextValidation?.tickMicrostructure,
+      };
+
+      let m1Candles =
+        config.dataProvider !== 'metaapi'
+          ? await provider.getCandles('M1', 120).catch(() => [])
+          : undefined;
+
+      if (config.dataProvider === 'metaapi') {
+        const preCheck = await scalpingValidator.validate(baseScalpInput);
+        if (preCheck.signal) {
+          m1Candles = await provider.getCandles('M1', 120).catch(() => []);
+        }
+      }
+
+      const scalpCheck =
+        config.dataProvider === 'metaapi' && m1Candles === undefined
+          ? null
+          : await scalpingValidator.evaluateForAutoSignal(
+              {
+                ...baseScalpInput,
+                m1Candles,
+              },
+              { commitOnMatch: false }
+            );
+
+      if (scalpCheck?.emittedSignal) {
+        const signalAgeMs = Date.now() - scalpCheck.validation.tick.timestampMs;
+        if (signalAgeMs > 45_000) {
+          logger.warn('Sinyal Scalping dibatalkan sebelum kirim karena tick sudah basi', {
+            ageSec: Math.round(signalAgeMs / 1000),
+            side: scalpCheck.emittedSignal.side,
+            entry: scalpCheck.emittedSignal.entry,
+          });
+        } else {
+          try {
+            await bot.sendScalpingSignal(scalpCheck.validation);
+            scalpingValidator.commitEmittedSignal(scalpCheck.validation, Date.now());
+            dispatcher.emitSignal(scalpCheck.emittedSignal);
+            logger.info('Sinyal Scalping terkirim ke Telegram', {
+              symbol: scalpCheck.emittedSignal.symbol,
+              side: scalpCheck.emittedSignal.side,
+              entry: scalpCheck.emittedSignal.entry,
+              takeProfit: scalpCheck.emittedSignal.takeProfit1,
+              stopLoss: scalpCheck.emittedSignal.stopLoss,
+              score: scalpCheck.validation.confidenceScore.total,
+            });
+          } catch (err) {
+            logger.warn('Gagal mengirim sinyal scalping ke Telegram', {
+              error: getErrorMessage(err),
+            });
+          }
+        }
+      } else if (scalpCheck?.suppressedReason) {
+        logger.debug('Scalping validator hold', { reason: scalpCheck.suppressedReason });
+      }
+    }
+
     if (!autoCheck) {
       return;
     }
 
+    const sendVolatilitySafe = async (msg: string): Promise<void> => {
+      try {
+        await bot.sendVolatilityAlert(msg);
+      } catch (err) {
+        logger.warn('Gagal mengirim alert volatilitas/retest ke Telegram', {
+          error: getErrorMessage(err),
+        });
+      }
+    };
+
     if (autoCheck.blackoutAlertMessage) {
-      await bot.sendVolatilityAlert(autoCheck.blackoutAlertMessage);
+      await sendVolatilitySafe(autoCheck.blackoutAlertMessage);
     }
 
     if (autoCheck.overextendedAlertMessage) {
-      await bot.sendVolatilityAlert(autoCheck.overextendedAlertMessage);
+      await sendVolatilitySafe(autoCheck.overextendedAlertMessage);
     }
 
     if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
-      await bot.sendVolatilityAlert(autoCheck.retestAlertMessage);
+      await sendVolatilitySafe(autoCheck.retestAlertMessage);
     }
 
     if (autoCheck.emittedSignal) {
       dispatcher.emitSignal(autoCheck.emittedSignal);
-      await bot.send3StageDecision(autoCheck.validation);
-      logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
-        symbol: autoCheck.emittedSignal.symbol,
-        side: autoCheck.emittedSignal.side,
-        entry: autoCheck.emittedSignal.entry,
-        rrr: autoCheck.emittedSignal.rrr,
-      });
+      try {
+        await bot.send3StageDecision(autoCheck.validation);
+        logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
+          symbol: autoCheck.emittedSignal.symbol,
+          side: autoCheck.emittedSignal.side,
+          entry: autoCheck.emittedSignal.entry,
+          rrr: autoCheck.emittedSignal.rrr,
+        });
+      } catch (err) {
+        logger.warn('Gagal mengirim sinyal 3-Tahap ke Telegram', {
+          error: getErrorMessage(err),
+        });
+      }
     } else if (autoCheck.suppressedReason) {
       logger.debug('3-Stage validator hold', { reason: autoCheck.suppressedReason });
     }

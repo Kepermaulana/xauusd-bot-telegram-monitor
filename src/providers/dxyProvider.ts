@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DataProviderType } from '../config/env.js';
 import { calculateEMA, getLatestDefined } from '../indicators/technical.js';
 import { Candle, IMarketDataProvider, roundPrice } from './IMarketDataProvider.js';
 import { getErrorMessage } from '../utils/errors.js';
@@ -43,7 +44,7 @@ export interface DxySnapshot {
 
 export interface DxyProviderOptions {
   marketProvider?: IMarketDataProvider;
-  dataProviderType: 'mock' | 'metaapi' | 'mt5_bridge';
+  dataProviderType: DataProviderType;
   cacheTtlMs?: number;
   timeoutMs?: number;
   yahooUrl?: string;
@@ -80,7 +81,7 @@ export function classifyDxySeries(closes: number[]): {
 
 export class DxyProvider {
   private readonly marketProvider?: IMarketDataProvider;
-  private readonly dataProviderType: 'mock' | 'metaapi' | 'mt5_bridge';
+  private readonly dataProviderType: DataProviderType;
   private readonly cacheTtlMs: number;
   private readonly timeoutMs: number;
   private readonly yahooUrl: string;

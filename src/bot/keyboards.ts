@@ -14,27 +14,32 @@ export function buildMainKeyboard(
 
   return new InlineKeyboard()
     .text('📊 Analisa', 'cb:analisa')
+    .text('⚡ Scalping', 'cb:scalp')
     .text(modeLabel, 'cb:mode:toggle')
-    .text('📡 Live', 'cb:live:on')
     .row()
+    .text('📡 Live', 'cb:live:on')
     .text('🔌 Status Feed', 'cb:feed')
     .text('📅 News USD', 'cb:news')
-    .text('🌍 Macro', 'cb:macro')
     .row()
+    .text('🌍 Macro', 'cb:macro')
     .text('📊 Cek Harga', 'cb:price')
+    .text('📈 Chart M5', 'cb:chart:M5')
+    .row()
     .text('📈 Chart M15', 'cb:chart:M15')
     .text('📈 Chart H1', 'cb:chart:H1')
-    .row()
     .text('🔔 Daftar Alert', 'cb:alerts')
-    .text('🧮 Hitung Lot', 'cb:risk_help')
     .row()
+    .text('🧮 Hitung Lot', 'cb:risk_help')
     .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
 }
 
 export function buildLiveKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
   return new InlineKeyboard()
     .text('📊 Analisa 3 Tahap', 'cb:analisa')
+    .text('⚡ Scalping', 'cb:scalp')
     .text('🔌 Feed', 'cb:feed')
+    .row()
+    .text('📈 Chart M5', 'cb:chart:M5')
     .text('📈 Chart M15', 'cb:chart:M15')
     .text('⏸️ Stop Live', 'cb:live:off')
     .row()
@@ -89,4 +94,25 @@ export function buildSessionReminderToggleKeyboard(enabled: boolean): InlineKeyb
   return new InlineKeyboard()
     .text(enabled ? '🔕 Matikan Pengingat' : '🔔 Aktifkan Pengingat', 'cb:sesi:toggle')
     .text('🧪 Test Notif', 'cb:sesi:test');
+}
+
+export function buildScalpingKeyboard(
+  mt5WebTerminalUrl: string,
+  scalpAutoEnabled: boolean
+): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('🔄 Analisa Scalping', 'cb:scalp')
+    .text(scalpAutoEnabled ? '⏸️ Auto-Scalp: ON' : '▶️ Auto-Scalp: OFF', 'cb:scalp:toggle')
+    .row()
+    .text('📈 Chart M5', 'cb:chart:M5')
+    .text('📈 Chart M1', 'cb:chart:M1')
+    .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
+}
+
+export function buildScalpingSignalKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('📈 Chart M5', 'cb:chart:M5')
+    .text('⚡ Cek Scalping', 'cb:scalp')
+    .row()
+    .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
 }

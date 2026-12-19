@@ -22,12 +22,16 @@ Aplikasi pemantau chart **MT5 XAU/USD** secara real-time melalui **Telegram** (`
 ### 2. Perintah Telegram Tersedia
 - `/start` & `/help` — Menu interaktif inline keyboard & status sumber data.
 - `/analisa` — Analisa lengkap **4-Gate Decision Engine** (Kalender & Sesi, Tren & Fundamental, Konfirmasi M15/H1 + VWAP + Liquidity Sweep + Tick Microstructure, Risk & Spread) beserta Skor Confluence (`0–100`), Lot, SL, TP1, TP2, atau zona `WAIT RETEST`.
+- `/scalp` (alias `/scalping`) — Analisa & Sinyal **Scalping** (`M1` + `M5` + `M15` + VWAP + S/R Headroom + Tick Microstructure) dengan target default **TP `$10` / SL `$10`** (misal entry `3690` -> BUY TP `3700` / SL `3680`, atau SELL TP `3680` / SL `3700`) beserta proteksi berita, spread, RSI, & S/R.
+  - `/scalp on|off` — Aktifkan / matikan notifikasi auto-scalping.
+  - `/scalp set <tp_usd> [sl_usd]` — Ubah jarak TP & SL ($), atau `/scalp reset` untuk kembali ke `$10 / $10`.
+  - `/scalp test [buy|sell]` — Kirim simulasi notifikasi sinyal scalping.
 - `/mode [strict|balanced]` — Ganti mode strategi:
   - `balanced` *(default)*: Tier 1 Swing (`1.0%` risk, Min RRR `1:2.0`) + Tier 2 Intraday Momentum (`0.5%` risk, Min RRR `1:1.5`) + rencana `WAIT RETEST` Fib `38.2%–61.8%`.
   - `strict`: Hanya sinyal Tier 1 Swing saat `D1` & `H4` searah dengan RRR `>= 1:2.0`.
 - `/live [on|off]` — Live Monitor Real-Time yang mengedit satu pesan status secara berkala (`LIVE_UPDATE_INTERVAL_MS`).
 - `/price` (alias `/xau`) — Harga Bid/Ask, Spread, perubahan harian, Sesi aktif, Harga vs VWAP / PDH / PDL, Tick Speed & Tick Pressure, Trend H4 & H1, RSI(14), ATR(14), dan Support/Resistance terdekat.
-- `/chart [M15|H1|H4]` — Gambar candlestick chart via QuickChart.io (`AbortSignal.timeout`) dengan EMA 50, EMA 200, dan S/R.
+- `/chart [M1|M5|M15|H1|H4]` — Gambar candlestick chart via QuickChart.io (`AbortSignal.timeout`) dengan EMA, S/R, dan level setup.
 - `/feed` — Status koneksi feed (`HEALTHY`, `INITIALIZING`, `STALE_DISCONNECTED`, `MARKET_CLOSED`), latency, simbol aktif, dan spesifikasi kontrak broker.
 - `/news` — Jadwal berita High-Impact USD hari ini (WIB) & status `NEWS_BLACKOUT` (`±30` menit).
 - `/macro [fed|risk]` — Lihat/ubah konteks makro manual (`/macro fed hawkish|neutral|dovish`, `/macro risk normal|elevated`) yang digabung dengan korelasi DXY.
@@ -99,11 +103,41 @@ Lalu buka bot Telegram Anda dan kirim `/start`, `/analisa`, `/price`, `/chart M1
    - **MT5 Server Name** (contoh: `FBS-Real` atau `FBS-Real-4` sesuai yang tertera di dashboard).
    - **Investor Password** (jika belum punya atau lupa, klik menu pengaturan password di detail akun FBS untuk membuat/mengatur **Investor Password (Read-Only)** yang berbeda dari Trader/Master Password).
 
-### Langkah Beralih dari Mode `mock` ke Live (`metaapi` atau `mt5_bridge`)
+### Langkah Beralih dari Mode `mock` ke Live (`deriv`, `ctrader`, `metaapi`, atau `mt5_bridge`)
+
+#### Opsi D (Gratis Instan Tanpa KYC & Tanpa MT5 Desktop): `deriv` (Deriv WebSocket API)
+1. Tidak perlu daftar API key maupun menunggu KYC (langsung memakai public WebSocket endpoint `wss://api.derivws.com/trading/v1/options/ws/public` untuk simbol `frxXAUUSD`).
+2. Ubah `.env` Anda:
+   ```env
+   DATA_PROVIDER=deriv
+   DERIV_APP_ID=1089
+   DERIV_SYMBOL=frxXAUUSD
+   DEFAULT_EQUITY_USD=1000
+   MAX_SPREAD_POINTS=80
+   ```
+   *(Menyediakan live tick Bid/Ask dan OHLC `M1`, `M5`, `M15`, `H1`, `H4`, `D1` secara real-time, serta memakai `DEFAULT_EQUITY_USD` untuk kalkulasi lot. `MAX_SPREAD_POINTS=80` disarankan karena spread normal `frxXAUUSD` berkisar 60–70 points. Eksekusi manual tetap melalui MT5 Web Terminal FBS).*
+
+#### Opsi C (Gratis Permanen & Tanpa MT5 Desktop): `ctrader` (cTrader Open API)
+1. Daftar/login **cTID** gratis di [cTrader Open API Portal](https://openapi.ctrader.com/) dan pastikan Anda sudah punya minimal 1 akun **cTrader Demo** gratis (bisa dibuat di `app.ctrader.com` atau broker cTrader mana saja).
+2. Di portal developer cTrader, buka **Applications -> New Application**, salin **Client ID** & **Client Secret**.
+3. Buka tab **Playground** di aplikasi tersebut, pilih scope **Accounts / Read-only**, klik **Get Token**, lalu salin **Access Token** & **Refresh Token**.
+4. Ubah `.env` Anda:
+   ```env
+   DATA_PROVIDER=ctrader
+   CTRADER_CLIENT_ID=your_client_id
+   CTRADER_CLIENT_SECRET=your_client_secret
+   CTRADER_ACCESS_TOKEN=your_access_token
+   CTRADER_REFRESH_TOKEN=your_refresh_token
+   CTRADER_ACCOUNT_ID=
+   CTRADER_ENVIRONMENT=demo
+   CTRADER_USE_DEFAULT_EQUITY=true
+   MT5_SYMBOL=XAUUSD
+   ```
+   *(Biarkan `CTRADER_ACCOUNT_ID` kosong agar bot melakukan auto-discovery akun Demo Anda. Dengan `CTRADER_USE_DEFAULT_EQUITY=true`, perhitungan lot otomatis memakai `DEFAULT_EQUITY_USD` agar sesuai modal akun FBS Anda, bukan saldo virtual Demo cTrader. Catatan: harga spot & spread mengikuti feed broker cTrader Demo, dan eksekusi manual tetap lewat tombol MT5 Web Terminal FBS).*
 
 #### Opsi A: `metaapi` (Headless Cloud — Cocok untuk VPS Linux 1 GB RAM / macOS)
 1. Daftar di [MetaApi Cloud](https://app.metaapi.cloud/) dan tambahkan akun MT5 Real FBS menggunakan **MT5 Login**, **Server Name**, dan **Investor Password (Read-Only)**.
-2. Pastikan status akun di MetaApi sudah `DEPLOYED` & `CONNECTED`, lalu salin `Account ID` dan `API Token`.
+2. Pastikan status akun di MetaApi sudah `DEPLOYED` & `CONNECTED` (disarankan pilih server tipe `cloud-g2` agar hemat kuota trial), lalu salin `Account ID` dan `API Token`.
 3. Ubah `.env` Anda:
    ```env
    DATA_PROVIDER=metaapi
@@ -111,8 +145,19 @@ Lalu buka bot Telegram Anda dan kirim `/start`, `/analisa`, `/price`, `/chart M1
    METAAPI_ACCOUNT_ID=your_metaapi_account_id
    MT5_SYMBOL=XAUUSD
    FEED_STALE_SECONDS=60
+
+   # Proteksi Kuota & Free Trial MetaApi (sudah punya default aman)
+   METAAPI_USE_STREAMING=true
+   METAAPI_QUOTE_INTERVAL_MS=5000
+   METAAPI_MAX_REST_CALLS_PER_MINUTE=15
+   METAAPI_MAX_REST_CALLS_PER_HOUR=180
+   METAAPI_MAX_REST_CALLS_PER_DAY=1500
+   METAAPI_MIN_REQUEST_GAP_MS=350
+   METAAPI_ACCOUNT_CACHE_SECONDS=300
+   METAAPI_AUTO_DEPLOY=true
+   METAAPI_UNDEPLOY_ON_WEEKEND=false
    ```
-   *(Jika simbol di server FBS Anda memakai suffix seperti `XAUUSDc`, `XAUUSDm`, `XAUUSD.p`, atau `GOLD`, adapter `metaapi` akan melakukan **auto-discovery** dan membaca `contractSize` broker secara otomatis. `dailyOpen` di-cache per hari UTC untuk menghemat RPC).*
+   *(Adapter `metaapi` otomatis memakai **WebSocket Streaming + Cache Bar-Close Inkremental** sehingga `getTick()` dan `getAccountInfo()` tidak memanggil RPC berulang tiap 5 detik, request historis diantrekan 1-per-1 dengan jeda `350 ms`, dan HTTP `429` ditangani dengan cooldown + fallback cache lokal. Aktifkan `METAAPI_UNDEPLOY_ON_WEEKEND=true` jika ingin akun otomatis `undeploy` saat akhir pekan Sabtu 05:15–Senin 04:45 WIB untuk menghemat jam hosting trial. Jika simbol di server FBS memakai suffix seperti `XAUUSDc`, `XAUUSDm`, `XAUUSD.p`, atau `GOLD`, adapter melakukan **auto-discovery** dan membaca `contractSize` broker otomatis).*
 
 #### Opsi B: `mt5_bridge` (100% Gratis via MT5 Desktop Lokal / VPS Windows)
 1. Login di aplikasi **MetaTrader 5 Desktop** memakai **MT5 Login**, **Server Name**, dan **Investor Password (Read-Only)**.
@@ -180,9 +225,10 @@ src/
 ├── bot/          # TelegramBot, formatters HTML, inline keyboards, rate limiter & webhook server
 ├── chart/        # QuickChartService (candlestick PNG tanpa browser headless)
 ├── config/       # env.ts (Zod validation + READ_ONLY lock) & strategyConfig.ts
-├── engine/       # decisionValidator, technicalAnalyzer, fundamentalAnalyzer, liveAdvisory,
-│                 # tickMicrostructureAnalyzer, sessionFilter, economicCalendar, AlertManager,
-│                 # riskEngine, RiskCalculator, macroContextStore, strategyModeStore, TradeSignal
+├── engine/       # decisionValidator, scalpingEngine, scalpingConfigStore, technicalAnalyzer,
+│                 # fundamentalAnalyzer, liveAdvisory, tickMicrostructureAnalyzer, sessionFilter,
+│                 # economicCalendar, AlertManager, riskEngine, RiskCalculator, macroContextStore,
+│                 # strategyModeStore, TradeSignal
 ├── execution/    # ITradeExecutor & ReadOnlyNoOpExecutor (v1 no-op guard)
 ├── indicators/   # technical.ts (EMA/RSI/ATR/PA), srDetector.ts, vwapCalculator.ts
 ├── providers/    # MetaApi, MT5 Bridge, Mock, DxyProvider, FeedHealthMonitor, symbolResolver

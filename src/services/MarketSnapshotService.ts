@@ -29,6 +29,10 @@ export interface LiveMonitorSnapshot {
 
 export interface FullAnalysisSnapshot extends LiveMonitorSnapshot {}
 
+export interface ScalpingSnapshot extends LiveMonitorSnapshot {
+  m1: Candle[];
+}
+
 /**
  * Centralizes market data fetching, broker contract spec resolution, and feed health tracking.
  * Eliminates duplicate candle/tick orchestration across polling loop and Telegram handlers.
@@ -118,6 +122,22 @@ export class MarketSnapshotService {
     const spec = this.getBrokerSpec();
     const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
     return { tick, d1, h4, h1, m15, m5, account, spec, equityUsd };
+  }
+
+  public async fetchScalpingSnapshot(tickOverride?: MarketTick): Promise<ScalpingSnapshot> {
+    const [tick, m1, m5, m15, h1, h4, d1, account] = await Promise.all([
+      tickOverride ? Promise.resolve(tickOverride) : this.fetchTrackedTick(),
+      this.provider.getCandles('M1', 120).catch(() => []),
+      this.provider.getCandles('M5', 160),
+      this.provider.getCandles('M15', 220),
+      this.provider.getCandles('H1', 220),
+      this.provider.getCandles('H4', 120).catch(() => []),
+      this.provider.getCandles('D1', 30).catch(() => []),
+      this.provider.getAccountInfo(),
+    ]);
+    const spec = this.getBrokerSpec();
+    const equityUsd = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
+    return { tick, m1, m5, m15, h1, h4, d1, account, spec, equityUsd };
   }
 
   public async fetchPriceSnapshot(): Promise<{

@@ -1,4 +1,6 @@
-import { Bot, Context, InputFile } from 'grammy';
+import https from 'node:https';
+import { Bot, Context, GrammyError, InputFile, Transformer } from 'grammy';
+import type { BotCommand } from 'grammy/types';
 import { QuickChartService } from '../chart/QuickChartService.js';
 import { AppConfig } from '../config/env.js';
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
@@ -18,7 +20,13 @@ import {
   SessionReminderTrigger,
 } from '../engine/sessionReminder.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
-import { SignalDispatcher, TradeSignal } from '../engine/TradeSignal.js';
+import { ScalpingConfigStore } from '../engine/scalpingConfigStore.js';
+import {
+  createSimulatedScalpDecision,
+  ScalpingValidationResult,
+  ScalpingValidator,
+} from '../engine/scalpingEngine.js';
+import { SignalDispatcher, SignalSide, TradeSignal } from '../engine/TradeSignal.js';
 import { detectH4H1SupportResistance } from '../indicators/srDetector.js';
 import { calculateATR, detectSupportResistance, getLatestDefined } from '../indicators/technical.js';
 import { computeIntradayVwapContext } from '../indicators/vwapCalculator.js';
@@ -35,7 +43,7 @@ import {
 import { BoundedTaskQueue } from '../queue/BoundedTaskQueue.js';
 import { MarketSnapshotService } from '../services/MarketSnapshotService.js';
 import type { PreNewsSignalRecord, SqliteStateStore } from '../storage/SqliteStateStore.js';
-import { getErrorMessage } from '../utils/errors.js';
+import { getErrorMessage, withTimeout } from '../utils/errors.js';
 import { createLogger } from '../utils/logger.js';
 import { formatWibTimestamp } from '../utils/time.js';
 import { formatDualWibMt5Timestamp } from '../utils/timeNormalizer.js';
@@ -54,6 +62,9 @@ import {
   formatPreNewsBreakEvenReminderMessage,
   formatPriceMessage,
   formatRiskMessage,
+  formatScalpingAnalysisMessage,
+  formatScalpingConfigMessage,
+  formatScalpingSignalNotification,
   formatSessionReminderMessage,
   formatSessionStatusMessage,
   formatSignalMessage,
@@ -68,6 +79,8 @@ import {
   buildModeSelectKeyboard,
   buildModeToggleKeyboard,
   buildPriceKeyboard,
+  buildScalpingKeyboard,
+  buildScalpingSignalKeyboard,
   buildSessionReminderKeyboard,
   buildSessionReminderToggleKeyboard,
   buildWebTerminalKeyboard,
@@ -81,11 +94,61 @@ interface BotRuntimeState {
   autoSignalEnabled: boolean;
   liveMonitorEnabled: boolean;
   sessionRemindersEnabled: boolean;
+  scalpingEnabled?: boolean;
   liveMessageId: number | null;
   lastLiveUpdateMs: number;
 }
 
 const BOT_RUNTIME_KEY = 'bot_runtime';
+const COMMAND_MENU_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const COMMAND_MENU_RETRY_BASE_MS = 15_000;
+const COMMAND_MENU_RETRY_MAX_MS = 300_000;
+const LIVE_FAILURE_BACKOFF_BASE_MS = 15_000;
+const LIVE_FAILURE_BACKOFF_MAX_MS = 120_000;
+const POLLING_RESTART_BASE_MS = 5_000;
+const POLLING_RESTART_CONFLICT_MS = 30_000;
+const POLLING_RESTART_MAX_MS = 60_000;
+
+export const TELEGRAM_BOT_COMMANDS: readonly BotCommand[] = [
+  { command: 'start', description: 'Menu interaktif & pintasan MT5 Web' },
+  { command: 'analisa', description: 'Analisa 2-Tier + Rapor 4 Syarat & Skor' },
+  { command: 'scalp', description: 'Analisa & Sinyal Scalping (default TP $12 / SL $12)' },
+  { command: 'forensic', description: 'Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)' },
+  { command: 'mode', description: 'Mode strategi: strict | balanced' },
+  { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
+  { command: 'live', description: 'Live monitor real-time + saran BUY/SELL (on|off)' },
+  { command: 'sesi', description: 'Pengingat Sesi London & Overlap NY (on|off|test)' },
+  { command: 'news', description: 'Jadwal berita High-Impact USD hari ini (WIB)' },
+  { command: 'macro', description: 'Lihat/ubah bias The Fed & Safe Haven' },
+  { command: 'price', description: 'Harga XAU/USD, Spread, Trend, RSI, ATR' },
+  { command: 'xau', description: 'Alias cepat untuk /price' },
+  { command: 'chart', description: 'Chart candlestick [M1|M5|M15|H1|H4] + EMA & S/R' },
+  { command: 'setalert', description: 'Pasang alert harga, misal: /setalert 2650' },
+  { command: 'alerts', description: 'Daftar price alert aktif' },
+  { command: 'delalert', description: 'Hapus alert berdasarkan ID' },
+  { command: 'risk', description: 'Kalkulator lot: /risk <modal> [risk%]' },
+  { command: 'signal', description: 'Kontrol sinyal: on | off | test' },
+  { command: 'help', description: 'Tampilkan daftar perintah' },
+];
+
+type TelegramAbortSignal = Parameters<Bot['api']['sendMessage']>[3];
+
+function combineAbortSignalWithTimeout(
+  callerSignal: unknown,
+  timeoutMs: number
+): TelegramAbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (
+    callerSignal &&
+    typeof (callerSignal as { addEventListener?: unknown }).addEventListener === 'function'
+  ) {
+    return AbortSignal.any([
+      callerSignal as AbortSignal,
+      timeoutSignal,
+    ]) as unknown as TelegramAbortSignal;
+  }
+  return timeoutSignal as unknown as TelegramAbortSignal;
+}
 
 export class TelegramTradingBot {
   private readonly bot: Bot;
@@ -101,20 +164,42 @@ export class TelegramTradingBot {
   private readonly calendarService: EconomicCalendarService;
   private readonly feedMonitor: FeedHealthMonitor;
   private readonly strategyModeStore: StrategyModeStore;
+  private readonly scalpingConfigStore: ScalpingConfigStore;
+  private readonly scalpingValidator: ScalpingValidator;
   private readonly sessionReminderTracker: SessionReminderTracker;
   private readonly stateStore?: SqliteStateStore;
   private readonly rateLimiter: TelegramRateLimiter;
   private readonly taskQueue: BoundedTaskQueue;
+  private readonly httpsAgent: https.Agent;
   private webhookServer: TelegramWebhookServer | null = null;
 
   private autoSignalEnabled = true;
   private liveMonitorEnabled: boolean;
   private sessionRemindersEnabled: boolean;
+  private scalpingEnabled: boolean;
   private liveMessageId: number | null = null;
   private lastLiveUpdateMs = 0;
   private lastLiveText = '';
   private lastLiveSignature = '';
   private rateLimitUntilMs = 0;
+  private liveConsecutiveFailures = 0;
+  private liveBackoffUntilMs = 0;
+  private lastLiveFailureWarnMs = 0;
+
+  private stopping = false;
+  private started = false;
+  private greetingSentOnBoot = false;
+  private commandMenuSynced = false;
+  private commandMenuRetryAttempt = 0;
+  private commandMenuTimer: NodeJS.Timeout | null = null;
+  private commandMenuSyncInFlight: Promise<boolean> | null = null;
+  private pollingRestartAttempt = 0;
+  private pollingRestartTimer: NodeJS.Timeout | null = null;
+  private consecutivePollingFailures = 0;
+  private lastGetUpdatesSuccessAtMs: number | null = null;
+  private lastPollingErrorAtMs: number | null = null;
+  private lastPollingWarnLoggedAtMs = 0;
+  private lastPollingError: string | null = null;
 
   constructor(params: {
     config: AppConfig;
@@ -129,6 +214,8 @@ export class TelegramTradingBot {
     calendarService: EconomicCalendarService;
     feedMonitor: FeedHealthMonitor;
     strategyModeStore: StrategyModeStore;
+    scalpingConfigStore?: ScalpingConfigStore;
+    scalpingValidator?: ScalpingValidator;
     sessionReminderTracker?: SessionReminderTracker;
     stateStore?: SqliteStateStore;
     taskQueue?: BoundedTaskQueue;
@@ -152,6 +239,23 @@ export class TelegramTradingBot {
     this.calendarService = params.calendarService;
     this.strategyModeStore = params.strategyModeStore;
     this.stateStore = params.stateStore;
+    this.scalpingConfigStore =
+      params.scalpingConfigStore ??
+      new ScalpingConfigStore({
+        stateStore: params.stateStore,
+        defaultTpUsd: params.config.scalpTpUsd,
+        defaultSlUsd: params.config.scalpSlUsd,
+      });
+    this.scalpingValidator =
+      params.scalpingValidator ??
+      new ScalpingValidator({
+        dxyProvider: params.dxyProvider,
+        macroStore: params.macroStore,
+        calendarService: params.calendarService,
+        scalpingConfigStore: this.scalpingConfigStore,
+        stateStore: params.stateStore,
+        cooldownMinutes: params.config.scalpCooldownMinutes,
+      });
     this.sessionReminderTracker =
       params.sessionReminderTracker ?? new SessionReminderTracker(params.stateStore);
     this.taskQueue =
@@ -159,6 +263,7 @@ export class TelegramTradingBot {
       new BoundedTaskQueue({ concurrency: 2, maxQueueSize: 20, defaultTimeoutMs: 20_000 });
     this.liveMonitorEnabled = params.config.liveMonitorEnabled;
     this.sessionRemindersEnabled = params.config.sessionRemindersEnabled;
+    this.scalpingEnabled = params.config.scalpEnabled;
 
     const savedRuntime = this.stateStore?.getJson<Partial<BotRuntimeState>>(BOT_RUNTIME_KEY);
     if (savedRuntime) {
@@ -171,6 +276,9 @@ export class TelegramTradingBot {
       if (typeof savedRuntime.sessionRemindersEnabled === 'boolean') {
         this.sessionRemindersEnabled = savedRuntime.sessionRemindersEnabled;
       }
+      if (typeof savedRuntime.scalpingEnabled === 'boolean') {
+        this.scalpingEnabled = savedRuntime.scalpingEnabled;
+      }
       if (typeof savedRuntime.liveMessageId === 'number') {
         this.liveMessageId = savedRuntime.liveMessageId;
       }
@@ -180,9 +288,24 @@ export class TelegramTradingBot {
     }
 
     this.rateLimiter = new TelegramRateLimiter();
-    this.bot = new Bot(params.config.telegramBotToken, {
-      client: { timeoutSeconds: 45 },
+    // Avoid stale keep-alive sockets after sleep/network switches and handle dual-stack IPv4 fallback cleanly
+    this.httpsAgent = new https.Agent({
+      keepAlive: false,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 500,
     });
+    this.bot = new Bot(params.config.telegramBotToken, {
+      client: {
+        timeoutSeconds: 45,
+        baseFetchConfig: {
+          compress: true,
+          agent: this.httpsAgent,
+        },
+      },
+    });
+    // Inner transformer: per-attempt timeouts (created at dispatch time) & getUpdates polling telemetry
+    this.bot.api.config.use(this.createTelemetryAndTimeoutTransformer());
+    // Outer transformer: priority-aware rate limiter & 429 retry
     this.bot.api.config.use(this.rateLimiter.createTransformer());
 
     this.registerSecurityMiddleware();
@@ -194,6 +317,7 @@ export class TelegramTradingBot {
       autoSignalEnabled: this.autoSignalEnabled,
       liveMonitorEnabled: this.liveMonitorEnabled,
       sessionRemindersEnabled: this.sessionRemindersEnabled,
+      scalpingEnabled: this.scalpingEnabled,
       liveMessageId: this.liveMessageId,
       lastLiveUpdateMs: this.lastLiveUpdateMs,
     });
@@ -215,44 +339,241 @@ export class TelegramTradingBot {
     return this.sessionRemindersEnabled;
   }
 
+  public isScalpingEnabled(): boolean {
+    return this.scalpingEnabled;
+  }
+
+  public getTelegramHealth(): {
+    pollingActive: boolean;
+    commandMenuSynced: boolean;
+    lastGetUpdatesSuccessAtMs: number | null;
+    lastPollingErrorAtMs: number | null;
+    consecutivePollingFailures: number;
+    lastPollingError: string | null;
+    liveConsecutiveFailures: number;
+    rateLimited: boolean;
+    pendingOutbound: number;
+  } {
+    return {
+      pollingActive: this.bot.isRunning(),
+      commandMenuSynced: this.commandMenuSynced,
+      lastGetUpdatesSuccessAtMs: this.lastGetUpdatesSuccessAtMs,
+      lastPollingErrorAtMs: this.lastPollingErrorAtMs,
+      consecutivePollingFailures: this.consecutivePollingFailures,
+      lastPollingError: this.lastPollingError,
+      liveConsecutiveFailures: this.liveConsecutiveFailures,
+      rateLimited: this.rateLimiter.isRateLimited() || Date.now() < this.rateLimitUntilMs,
+      pendingOutbound: this.rateLimiter.getPendingCount(),
+    };
+  }
+
+  private createTelemetryAndTimeoutTransformer(): Transformer {
+    return async (prev, method, payload, signal) => {
+      if (method === 'getUpdates') {
+        try {
+          const res = await prev(method, payload, signal);
+          if (this.consecutivePollingFailures > 0) {
+            logger.info('Telegram Long Polling (getUpdates) pulih kembali', {
+              previousFailures: this.consecutivePollingFailures,
+            });
+          }
+          this.consecutivePollingFailures = 0;
+          this.lastGetUpdatesSuccessAtMs = Date.now();
+          this.lastPollingError = null;
+          return res;
+        } catch (error) {
+          if (!this.stopping) {
+            this.consecutivePollingFailures++;
+            const nowMs = Date.now();
+            const msg = getErrorMessage(error);
+            this.lastPollingError = msg;
+            this.lastPollingErrorAtMs = nowMs;
+            if (
+              this.consecutivePollingFailures === 1 ||
+              nowMs - this.lastPollingWarnLoggedAtMs >= 60_000
+            ) {
+              this.lastPollingWarnLoggedAtMs = nowMs;
+              logger.warn('Telegram Long Polling (getUpdates) gagal', {
+                failures: this.consecutivePollingFailures,
+                error: msg,
+              });
+            }
+          }
+          throw error;
+        }
+      }
+
+      const timeoutMs =
+        method === 'editMessageText' || method === 'editMessageCaption'
+          ? 8_000
+          : method === 'setMyCommands' || method === 'setChatMenuButton'
+            ? 10_000
+            : method === 'sendPhoto' || method === 'sendDocument'
+              ? 20_000
+              : 15_000;
+      const effectiveSignal = combineAbortSignalWithTimeout(signal, timeoutMs);
+      return prev(method, payload, effectiveSignal);
+    };
+  }
+
+  private clearCommandMenuTimer(): void {
+    if (this.commandMenuTimer) {
+      clearTimeout(this.commandMenuTimer);
+      this.commandMenuTimer = null;
+    }
+  }
+
+  private scheduleCommandMenuTimer(delayMs: number): void {
+    if (this.stopping || !this.started) {
+      return;
+    }
+    this.clearCommandMenuTimer();
+    this.commandMenuTimer = setTimeout(() => {
+      this.commandMenuTimer = null;
+      void this.syncCommandMenu();
+    }, delayMs);
+    this.commandMenuTimer.unref?.();
+  }
+
+  public async syncCommandMenu(): Promise<boolean> {
+    if (this.stopping) {
+      return false;
+    }
+    if (this.commandMenuSyncInFlight) {
+      return this.commandMenuSyncInFlight;
+    }
+
+    const run = (async (): Promise<boolean> => {
+      try {
+        await this.bot.api.setMyCommands([...TELEGRAM_BOT_COMMANDS]);
+        await this.bot.api.setMyCommands([...TELEGRAM_BOT_COMMANDS], {
+          scope: { type: 'all_private_chats' },
+        });
+        await this.bot.api.setChatMenuButton({
+          menu_button: { type: 'commands' },
+        });
+        this.commandMenuSynced = true;
+        this.commandMenuRetryAttempt = 0;
+        logger.info('Menu perintah Telegram (setMyCommands & menu button) berhasil didaftarkan');
+        this.scheduleCommandMenuTimer(COMMAND_MENU_REFRESH_INTERVAL_MS);
+        return true;
+      } catch (error) {
+        this.commandMenuSynced = false;
+        const delayMs = Math.min(
+          COMMAND_MENU_RETRY_MAX_MS,
+          COMMAND_MENU_RETRY_BASE_MS * 2 ** Math.min(this.commandMenuRetryAttempt, 4)
+        );
+        this.commandMenuRetryAttempt++;
+        logger.warn('Gagal mendaftarkan menu perintah Telegram, akan dicoba ulang di background', {
+          attempt: this.commandMenuRetryAttempt,
+          retryInSeconds: Math.round(delayMs / 1000),
+          error: getErrorMessage(error),
+        });
+        this.scheduleCommandMenuTimer(delayMs);
+        return false;
+      } finally {
+        this.commandMenuSyncInFlight = null;
+      }
+    })();
+
+    this.commandMenuSyncInFlight = run;
+    return run;
+  }
+
+  private schedulePollingRestart(delayMs: number): void {
+    if (this.stopping || this.pollingRestartTimer) {
+      return;
+    }
+    logger.warn(`Menjadwalkan restart Telegram Long Polling dalam ${Math.round(delayMs / 1000)} detik`);
+    this.pollingRestartTimer = setTimeout(() => {
+      this.pollingRestartTimer = null;
+      this.launchLongPolling();
+    }, delayMs);
+    this.pollingRestartTimer.unref?.();
+  }
+
+  private launchLongPolling(): void {
+    if (this.stopping || this.bot.isRunning()) {
+      return;
+    }
+    if (this.pollingRestartTimer) {
+      clearTimeout(this.pollingRestartTimer);
+      this.pollingRestartTimer = null;
+    }
+
+    void this.bot
+      .start({
+        onStart: async (botInfo) => {
+          this.pollingRestartAttempt = 0;
+          this.lastGetUpdatesSuccessAtMs = Date.now();
+          logger.info(`Telegram Bot @${botInfo.username} aktif (Long Polling)`);
+          if (!this.commandMenuSynced) {
+            void this.syncCommandMenu();
+          }
+          if (!this.greetingSentOnBoot) {
+            this.greetingSentOnBoot = true;
+            await this.sendStartupGreeting();
+          }
+        },
+      })
+      .then(() => {
+        if (!this.stopping) {
+          logger.warn('Telegram Long Polling berhenti tidak terduga, mencoba hidupkan ulang...');
+          this.schedulePollingRestart(POLLING_RESTART_BASE_MS);
+        }
+      })
+      .catch((error: unknown) => {
+        if (this.stopping) {
+          return;
+        }
+        const msg = getErrorMessage(error);
+        logger.error('Telegram Long Polling berhenti karena error', { error: msg });
+        if (error instanceof GrammyError && error.error_code === 401) {
+          logger.error(
+            'Token Telegram tidak valid (401 Unauthorized); polling tidak di-restart otomatis'
+          );
+          return;
+        }
+        const isConflict = error instanceof GrammyError && error.error_code === 409;
+        const delayMs = isConflict
+          ? POLLING_RESTART_CONFLICT_MS
+          : Math.min(
+              POLLING_RESTART_MAX_MS,
+              POLLING_RESTART_BASE_MS * 2 ** Math.min(this.pollingRestartAttempt, 4)
+            );
+        this.pollingRestartAttempt++;
+        this.schedulePollingRestart(delayMs);
+      });
+  }
+
   public async start(): Promise<void> {
-    this.bot.catch((err) => {
+    this.stopping = false;
+    this.started = true;
+
+    this.bot.catch(async (err) => {
       const update = err.ctx?.update;
       const updateKeys = update
         ? Object.keys(update).filter((k) => k !== 'update_id')
         : [];
+      const errMsg = getErrorMessage(err.error);
       logger.error('Grammy unhandled error', {
         updateId: update?.update_id,
         updateType: updateKeys.join(',') || 'unknown',
-        message: getErrorMessage(err.error),
+        message: errMsg,
         stack: err.error instanceof Error ? err.error.stack : undefined,
       });
-    });
 
-    await this.bot.api.setMyCommands([
-      { command: 'start', description: 'Menu interaktif & pintasan MT5 Web' },
-      { command: 'analisa', description: 'Analisa 2-Tier + Rapor 4 Syarat & Skor' },
-      { command: 'forensic', description: 'Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)' },
-      { command: 'mode', description: 'Mode strategi: strict | balanced' },
-      { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
-      { command: 'live', description: 'Live monitor real-time + saran BUY/SELL (on|off)' },
-      { command: 'sesi', description: 'Pengingat Sesi London & Overlap NY (on|off|test)' },
-      { command: 'news', description: 'Jadwal berita High-Impact USD hari ini (WIB)' },
-      { command: 'macro', description: 'Lihat/ubah bias The Fed & Safe Haven' },
-      { command: 'price', description: 'Harga XAU/USD, Spread, Trend, RSI, ATR' },
-      { command: 'xau', description: 'Alias cepat untuk /price' },
-      { command: 'chart', description: 'Chart candlestick [M15|H1|H4] + EMA & S/R' },
-      { command: 'setalert', description: 'Pasang alert harga, misal: /setalert 2650' },
-      { command: 'alerts', description: 'Daftar price alert aktif' },
-      { command: 'delalert', description: 'Hapus alert berdasarkan ID' },
-      { command: 'risk', description: 'Kalkulator lot: /risk <modal> [risk%]' },
-      { command: 'signal', description: 'Kontrol sinyal: on | off | test' },
-      { command: 'help', description: 'Tampilkan daftar perintah' },
-    ]);
-    logger.info('Menu perintah Telegram (setMyCommands) berhasil didaftarkan');
+      const isHttpErr = err.error instanceof Error && err.error.name === 'HttpError';
+      if (err.ctx?.chat && !isHttpErr) {
+        await err.ctx
+          .reply(`⚠️ Terjadi gangguan saat memproses perintah: ${errMsg}`)
+          .catch(() => undefined);
+      }
+    });
 
     if (this.config.telegramTransport === 'webhook') {
       await this.bot.init();
+      await this.syncCommandMenu();
       this.webhookServer = new TelegramWebhookServer({
         host: this.config.webhookHost,
         port: this.config.webhookPort,
@@ -263,23 +584,15 @@ export class TelegramTradingBot {
         },
       });
       await this.webhookServer.start();
+      this.greetingSentOnBoot = true;
       await this.sendStartupGreeting();
       return;
     }
 
+    // Non-blocking command menu sync so transient Telegram outages never prevent polling startup
+    await this.syncCommandMenu();
     logger.info('Memulai Telegram Bot dengan mode Long Polling...');
-    void this.bot
-      .start({
-        onStart: async (botInfo) => {
-          logger.info(`Telegram Bot @${botInfo.username} aktif (Long Polling)`);
-          await this.sendStartupGreeting();
-        },
-      })
-      .catch((error: unknown) => {
-        logger.error('Telegram Long Polling berhenti karena error', {
-          error: getErrorMessage(error),
-        });
-      });
+    this.launchLongPolling();
   }
 
   private async sendStartupGreeting(): Promise<void> {
@@ -310,6 +623,13 @@ export class TelegramTradingBot {
   }
 
   public async stop(): Promise<void> {
+    this.stopping = true;
+    this.started = false;
+    this.clearCommandMenuTimer();
+    if (this.pollingRestartTimer) {
+      clearTimeout(this.pollingRestartTimer);
+      this.pollingRestartTimer = null;
+    }
     await this.taskQueue.drainAndClose(5000);
     if (this.webhookServer) {
       await this.webhookServer.stop();
@@ -317,6 +637,7 @@ export class TelegramTradingBot {
     }
     this.rateLimiter.stop();
     await this.bot.stop();
+    this.httpsAgent.destroy();
     logger.info('Telegram Bot dihentikan');
   }
 
@@ -341,6 +662,29 @@ export class TelegramTradingBot {
       parse_mode: 'HTML',
       reply_markup: buildWebTerminalKeyboard(this.config.mt5WebTerminalUrl),
     });
+  }
+
+  public async sendScalpingSignal(
+    result: ScalpingValidationResult,
+    options?: { allowDuringRateLimit?: boolean }
+  ): Promise<void> {
+    if (!options?.allowDuringRateLimit) {
+      const remainingBlockMs = this.rateLimiter.getBlockedRemainingMs();
+      if (remainingBlockMs > 15_000) {
+        throw new Error(
+          `Telegram rate-limit aktif ${Math.ceil(remainingBlockMs / 1000)}d — sinyal scalping dibatalkan agar harga tidak basi`
+        );
+      }
+    }
+    const text = formatScalpingSignalNotification(result, this.feedMonitor.getSnapshot());
+    await withTimeout(
+      this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
+        parse_mode: 'HTML',
+        reply_markup: buildScalpingSignalKeyboard(this.config.mt5WebTerminalUrl),
+      }),
+      10_000,
+      'Telegram sendScalpingSignal'
+    );
   }
 
   public async sendFeedAlert(htmlText: string): Promise<void> {
@@ -419,7 +763,11 @@ export class TelegramTradingBot {
 
     const nowMs = Date.now();
     if (!forceNewMessage) {
-      if (nowMs < this.rateLimitUntilMs || this.rateLimiter.isRateLimited()) {
+      if (
+        nowMs < this.rateLimitUntilMs ||
+        nowMs < this.liveBackoffUntilMs ||
+        this.rateLimiter.isRateLimited()
+      ) {
         return;
       }
       if (nowMs - this.lastLiveUpdateMs < this.config.liveUpdateIntervalMs) {
@@ -449,30 +797,42 @@ export class TelegramTradingBot {
 
     try {
       if (forceNewMessage || this.liveMessageId === null) {
-        const sent = await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
-          parse_mode: 'HTML',
-          reply_markup: kb,
-        });
-        this.liveMessageId = sent.message_id;
-      } else {
-        await this.bot.api.editMessageText(
-          this.config.allowedTelegramChatId,
-          this.liveMessageId,
-          text,
-          {
+        const sent = await withTimeout(
+          this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
             parse_mode: 'HTML',
             reply_markup: kb,
-          }
+          }),
+          6_000,
+          'Telegram syncLiveMonitor send'
+        );
+        this.liveMessageId = sent.message_id;
+      } else {
+        await withTimeout(
+          this.bot.api.editMessageText(
+            this.config.allowedTelegramChatId,
+            this.liveMessageId,
+            text,
+            {
+              parse_mode: 'HTML',
+              reply_markup: kb,
+            }
+          ),
+          6_000,
+          'Telegram syncLiveMonitor edit'
         );
       }
       this.lastLiveText = text;
       this.lastLiveSignature = signature;
       this.lastLiveUpdateMs = nowMs;
+      this.liveConsecutiveFailures = 0;
+      this.liveBackoffUntilMs = 0;
       this.persistRuntimeState();
     } catch (error) {
       const msg = getErrorMessage(error);
       const lower = msg.toLowerCase();
       if (lower.includes('message is not modified')) {
+        this.liveConsecutiveFailures = 0;
+        this.liveBackoffUntilMs = 0;
         this.lastLiveText = text;
         this.lastLiveSignature = signature;
         return;
@@ -493,19 +853,23 @@ export class TelegramTradingBot {
         this.persistRuntimeState();
         if (!forceNewMessage && Date.now() >= this.rateLimitUntilMs && !this.rateLimiter.isRateLimited()) {
           try {
-            const resent = await this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
-              parse_mode: 'HTML',
-              reply_markup: kb,
-            });
+            const resent = await withTimeout(
+              this.bot.api.sendMessage(this.config.allowedTelegramChatId, text, {
+                parse_mode: 'HTML',
+                reply_markup: kb,
+              }),
+              6_000,
+              'Telegram syncLiveMonitor resend'
+            );
             this.liveMessageId = resent.message_id;
             this.lastLiveText = text;
             this.lastLiveSignature = signature;
             this.lastLiveUpdateMs = nowMs;
+            this.liveConsecutiveFailures = 0;
+            this.liveBackoffUntilMs = 0;
             this.persistRuntimeState();
           } catch (resendError) {
-            logger.warn('Gagal mengirim pesan pengganti Live Monitor', {
-              error: getErrorMessage(resendError),
-            });
+            this.recordLiveFailure(getErrorMessage(resendError));
           }
         }
         return;
@@ -514,10 +878,29 @@ export class TelegramTradingBot {
       if (retryMatch) {
         const retrySec = Number(retryMatch[1]) || 10;
         this.rateLimitUntilMs = Date.now() + retrySec * 1000;
+        this.liveBackoffUntilMs = Math.max(this.liveBackoffUntilMs, this.rateLimitUntilMs);
         logger.warn(`Telegram rate limit pada Live Monitor, jeda ${retrySec} detik`);
         return;
       }
-      logger.warn('Gagal memperbarui Live Monitor', { error: msg });
+      this.recordLiveFailure(msg);
+    }
+  }
+
+  private recordLiveFailure(errorMsg: string): void {
+    this.liveConsecutiveFailures++;
+    const backoffMs = Math.min(
+      LIVE_FAILURE_BACKOFF_MAX_MS,
+      LIVE_FAILURE_BACKOFF_BASE_MS * 2 ** Math.min(this.liveConsecutiveFailures - 1, 3)
+    );
+    const nowMs = Date.now();
+    this.liveBackoffUntilMs = nowMs + backoffMs;
+    if (this.liveConsecutiveFailures === 1 || nowMs - this.lastLiveFailureWarnMs >= 60_000) {
+      this.lastLiveFailureWarnMs = nowMs;
+      logger.warn('Gagal memperbarui Live Monitor (jeda backoff aktif)', {
+        failures: this.liveConsecutiveFailures,
+        backoffSeconds: Math.round(backoffMs / 1000),
+        error: errorMsg,
+      });
     }
   }
 
@@ -540,12 +923,15 @@ export class TelegramTradingBot {
         }
       }
 
-      await next();
+      await this.rateLimiter.runInteractive(() => next());
     });
   }
 
   private registerCommandsAndCallbacks(): void {
     this.bot.command(['start', 'help'], async (ctx) => {
+      if (this.started && !this.commandMenuSynced) {
+        void this.syncCommandMenu();
+      }
       await ctx.reply(
         formatStartMessage(
           this.provider.name,
@@ -572,6 +958,10 @@ export class TelegramTradingBot {
 
     this.bot.command('analisa', async (ctx) => {
       await this.runQueuedJob(ctx, 'analisa', () => this.handleAnalisa(ctx));
+    });
+
+    this.bot.command(['scalp', 'scalping'], async (ctx) => {
+      await this.handleScalpCommand(ctx, (ctx.match ?? '').trim().toLowerCase());
     });
 
     this.bot.command('forensic', async (ctx) => {
@@ -603,8 +993,9 @@ export class TelegramTradingBot {
       }
       if (sub === 'on' || sub === '') {
         this.liveMonitorEnabled = true;
+        this.liveBackoffUntilMs = 0;
         this.persistRuntimeState();
-        await this.triggerFreshLiveMessage();
+        await this.triggerFreshLiveMessage(ctx);
         return;
       }
       await ctx.reply(
@@ -615,7 +1006,8 @@ export class TelegramTradingBot {
 
     this.bot.command('chart', async (ctx) => {
       const arg = (ctx.match ?? '').trim().toUpperCase();
-      const tf: Timeframe = arg === 'H1' || arg === 'H4' ? arg : 'M15';
+      const tf: Timeframe =
+        arg === 'M1' || arg === 'M5' || arg === 'H1' || arg === 'H4' ? arg : 'M15';
       await this.runQueuedJob(ctx, `chart:${tf}`, () => this.handleChart(ctx, tf));
     });
 
@@ -683,6 +1075,32 @@ export class TelegramTradingBot {
       await this.runQueuedJob(ctx, 'cb:analisa', () => this.handleAnalisa(ctx));
     });
 
+    this.bot.callbackQuery('cb:scalp', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Menganalisa peluang scalping...' });
+      await this.runQueuedJob(ctx, 'cb:scalp', () => this.handleScalpAnalysis(ctx));
+    });
+
+    this.bot.callbackQuery('cb:scalp:toggle', async (ctx) => {
+      this.scalpingEnabled = !this.scalpingEnabled;
+      this.persistRuntimeState();
+      const cfg = this.scalpingConfigStore.getConfig();
+      await ctx.answerCallbackQuery({
+        text: `Auto-Scalp ${this.scalpingEnabled ? 'AKTIF' : 'NONAKTIF'}`,
+      });
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: cfg.tpUsd,
+          slUsd: cfg.slUsd,
+          updatedAtWib: cfg.updatedAtWib,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        }
+      );
+    });
+
     this.bot.callbackQuery('cb:mode:toggle', async (ctx) => {
       const current = this.strategyModeStore.getMode();
       const next: StrategyMode = current === 'balanced' ? 'strict' : 'balanced';
@@ -717,8 +1135,9 @@ export class TelegramTradingBot {
     this.bot.callbackQuery('cb:live:on', async (ctx) => {
       await ctx.answerCallbackQuery({ text: 'Mengaktifkan Live Monitor...' });
       this.liveMonitorEnabled = true;
+      this.liveBackoffUntilMs = 0;
       this.persistRuntimeState();
-      await this.triggerFreshLiveMessage();
+      await this.triggerFreshLiveMessage(ctx);
     });
 
     this.bot.callbackQuery('cb:live:off', async (ctx) => {
@@ -736,7 +1155,7 @@ export class TelegramTradingBot {
       await this.handlePrice(ctx);
     });
 
-    this.bot.callbackQuery(/^cb:chart:(M15|H1|H4)$/, async (ctx) => {
+    this.bot.callbackQuery(/^cb:chart:(M1|M5|M15|H1|H4)$/, async (ctx) => {
       await ctx.answerCallbackQuery({ text: 'Menyiapkan chart...' });
       const tf = ctx.match[1] as Timeframe;
       await this.runQueuedJob(ctx, `cb:chart:${tf}`, () => this.handleChart(ctx, tf));
@@ -766,7 +1185,7 @@ export class TelegramTradingBot {
 
     this.bot.callbackQuery('cb:sesi:test', async (ctx) => {
       await ctx.answerCallbackQuery({ text: 'Mengirim contoh pengingat sesi...' });
-      await this.sendSessionReminderTest();
+      await this.sendSessionReminderTest(undefined, ctx);
     });
   }
 
@@ -917,7 +1336,7 @@ export class TelegramTradingBot {
           : targetArg === 'london'
             ? 'LONDON_PRIME'
             : undefined;
-      await this.sendSessionReminderTest(preferredId);
+      await this.sendSessionReminderTest(preferredId, ctx);
       return;
     }
 
@@ -940,13 +1359,28 @@ export class TelegramTradingBot {
     );
   }
 
-  private async sendSessionReminderTest(preferredId?: SessionReminderId): Promise<void> {
-    const trigger = this.sessionReminderTracker.buildPreviewTrigger(preferredId);
-    let tick: MarketTick | undefined;
-    if (this.provider.isHealthy()) {
-      tick = await this.snapshotService.fetchTrackedTick().catch(() => undefined);
+  private async sendSessionReminderTest(
+    preferredId?: SessionReminderId,
+    replyCtx?: Context
+  ): Promise<void> {
+    try {
+      const trigger = this.sessionReminderTracker.buildPreviewTrigger(preferredId);
+      let tick: MarketTick | undefined;
+      if (this.provider.isHealthy()) {
+        tick = await this.snapshotService.fetchTrackedTick().catch(() => undefined);
+      }
+      await this.sendSessionReminder(trigger, tick, true);
+    } catch (error) {
+      const msg = getErrorMessage(error);
+      logger.warn('Gagal mengirim test pengingat sesi trading', { error: msg });
+      if (replyCtx) {
+        await replyCtx
+          .reply(`⚠️ Gagal mengirim test pengingat sesi: ${escapeHtml(msg)}`, {
+            parse_mode: 'HTML',
+          })
+          .catch(() => undefined);
+      }
     }
-    await this.sendSessionReminder(trigger, tick, true);
   }
 
   private async handleMode(ctx: Context, rawArg: string): Promise<void> {
@@ -978,13 +1412,14 @@ export class TelegramTradingBot {
   private async handleFeed(ctx: Context): Promise<void> {
     const account = await this.provider.getAccountInfo().catch(() => undefined);
     const snapshot = this.feedMonitor.getSnapshot();
-    await ctx.reply(formatFeedStatusMessage(snapshot, account), {
+    const resourceUsage = this.provider.getResourceUsage?.();
+    await ctx.reply(formatFeedStatusMessage(snapshot, account, resourceUsage), {
       parse_mode: 'HTML',
       reply_markup: buildFeedKeyboard(this.config.mt5WebTerminalUrl),
     });
   }
 
-  private async triggerFreshLiveMessage(): Promise<void> {
+  private async triggerFreshLiveMessage(replyCtx?: Context): Promise<void> {
     try {
       const snap = await this.snapshotService.fetchFullAnalysisSnapshot();
       const validation = await this.decisionValidator.validate({
@@ -1010,9 +1445,23 @@ export class TelegramTradingBot {
         pointSize: snap.spec.pointSize,
         digits: snap.spec.digits,
       });
+      const prevFailures = this.liveConsecutiveFailures;
       await this.syncLiveMonitor(advisory, true);
+      if (replyCtx && this.liveConsecutiveFailures > prevFailures) {
+        await replyCtx
+          .reply('⚠️ Live Monitor diaktifkan, namun gagal mengirim pesan baru ke Telegram. Sistem akan mencoba ulang otomatis.')
+          .catch(() => undefined);
+      }
     } catch (error) {
-      logger.error('Gagal memicu Live Monitor', { error: getErrorMessage(error) });
+      const msg = getErrorMessage(error);
+      logger.error('Gagal memicu Live Monitor', { error: msg });
+      if (replyCtx) {
+        await replyCtx
+          .reply(`⚠️ Live Monitor diaktifkan, namun gagal memuat data awal: ${escapeHtml(msg)}`, {
+            parse_mode: 'HTML',
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -1053,6 +1502,192 @@ export class TelegramTradingBot {
     } catch (error) {
       logger.error('Gagal menjalankan /analisa', { error: getErrorMessage(error) });
       await ctx.reply(`⚠️ Gagal menjalankan analisa 3 tahap: ${getErrorMessage(error)}`);
+    }
+  }
+
+  private async handleScalpCommand(ctx: Context, rawArg: string): Promise<void> {
+    const tokens = rawArg.split(/\s+/).filter(Boolean);
+    const sub = tokens[0] ?? '';
+
+    if (sub === '' || sub === 'analisa' || sub === 'check') {
+      await this.runQueuedJob(ctx, 'scalp:analisa', () => this.handleScalpAnalysis(ctx));
+      return;
+    }
+
+    if (sub === 'on' || sub === 'off') {
+      this.scalpingEnabled = sub === 'on';
+      this.persistRuntimeState();
+      const cfg = this.scalpingConfigStore.getConfig();
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: cfg.tpUsd,
+          slUsd: cfg.slUsd,
+          updatedAtWib: cfg.updatedAtWib,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        }
+      );
+      return;
+    }
+
+    if (sub === 'reset') {
+      const cfg = this.scalpingConfigStore.resetToDefaults();
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: cfg.tpUsd,
+          slUsd: cfg.slUsd,
+          updatedAtWib: cfg.updatedAtWib,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        }
+      );
+      return;
+    }
+
+    if (sub === 'set' || sub === 'tp' || sub === 'sl') {
+      const minUsd = STRATEGY_CONFIG.scalping.minTpSlUsd;
+      const maxUsd = STRATEGY_CONFIG.scalping.maxTpSlUsd;
+      const firstVal = Number(tokens[1]);
+      const secondVal = tokens[2] !== undefined ? Number(tokens[2]) : undefined;
+
+      const isValidUsd = (v: number | undefined): v is number =>
+        v !== undefined && Number.isFinite(v) && v >= minUsd && v <= maxUsd;
+
+      let updated = null;
+      if (sub === 'set' && isValidUsd(firstVal)) {
+        const slVal = secondVal !== undefined ? secondVal : firstVal;
+        if (isValidUsd(slVal)) {
+          updated = this.scalpingConfigStore.updateTargets({ tpUsd: firstVal, slUsd: slVal });
+        }
+      } else if (sub === 'tp' && isValidUsd(firstVal)) {
+        updated = this.scalpingConfigStore.updateTargets({ tpUsd: firstVal });
+      } else if (sub === 'sl' && isValidUsd(firstVal)) {
+        updated = this.scalpingConfigStore.updateTargets({ slUsd: firstVal });
+      }
+
+      if (!updated) {
+        await ctx.reply(
+          `Format salah. Nilai TP/SL harus antara $${minUsd} sampai $${maxUsd}.\nContoh:\n• <code>/scalp set 12 12</code> (TP $12, SL $12)\n• <code>/scalp tp 12</code>\n• <code>/scalp sl 10</code>\n• <code>/scalp reset</code>`,
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
+
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: updated.tpUsd,
+          slUsd: updated.slUsd,
+          updatedAtWib: updated.updatedAtWib,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        }
+      );
+      return;
+    }
+
+    if (sub === 'test') {
+      const requestedSide: SignalSide = tokens[1] === 'sell' ? 'SELL' : 'BUY';
+      await this.runQueuedJob(ctx, 'scalp:test', async () => {
+        const tick = await this.snapshotService.fetchTrackedTick();
+        const [m5, m15, account] = await Promise.all([
+          this.provider.getCandles('M5', 60).catch(() => []),
+          this.provider.getCandles('M15', 60).catch(() => []),
+          this.provider.getAccountInfo(),
+        ]);
+        const spec = this.snapshotService.getBrokerSpec();
+        const equity = account.equity > 0 ? account.equity : this.config.defaultEquityUsd;
+        const m5Atr14 = getLatestDefined(calculateATR(m5, STRATEGY_CONFIG.indicators.atrPeriod)) ?? 1.2;
+        const m15Atr14 = getLatestDefined(calculateATR(m15, STRATEGY_CONFIG.indicators.atrPeriod)) ?? 2.2;
+        const targets = this.scalpingConfigStore.getConfig();
+
+        const simResult = await createSimulatedScalpDecision({
+          symbol: spec.symbol,
+          side: requestedSide,
+          tick,
+          m5Atr14,
+          m15Atr14,
+          equityUsd: equity,
+          riskPercent: this.config.scalpRiskPercent,
+          pointSize: spec.pointSize,
+          digits: spec.digits,
+          contractSize: spec.contractSize,
+          minLot: spec.minVolume,
+          maxLot: spec.maxVolume,
+          lotStep: spec.volumeStep,
+          tpUsd: targets.tpUsd,
+          slUsd: targets.slUsd,
+          dxyProvider: this.dxyProvider,
+          macroStore: this.macroStore,
+        });
+        if (simResult.signal) {
+          this.dispatcher.emitSignal(simResult.signal);
+        }
+        await this.sendScalpingSignal(simResult, { allowDuringRateLimit: true });
+      });
+      return;
+    }
+
+    const cfg = this.scalpingConfigStore.getConfig();
+    await ctx.reply(
+      formatScalpingConfigMessage({
+        enabled: this.scalpingEnabled,
+        tpUsd: cfg.tpUsd,
+        slUsd: cfg.slUsd,
+        updatedAtWib: cfg.updatedAtWib,
+      }),
+      {
+        parse_mode: 'HTML',
+        reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+      }
+    );
+  }
+
+  private async handleScalpAnalysis(ctx: Context): Promise<void> {
+    try {
+      const snap = await this.snapshotService.fetchScalpingSnapshot();
+      const result = await this.scalpingValidator.validate({
+        symbol: snap.spec.symbol,
+        tick: snap.tick,
+        m1Candles: snap.m1,
+        m5Candles: snap.m5,
+        m15Candles: snap.m15,
+        h1Candles: snap.h1,
+        h4Candles: snap.h4,
+        d1Candles: snap.d1,
+        equityUsd: snap.equityUsd,
+        riskPercent: this.config.scalpRiskPercent,
+        pointSize: snap.spec.pointSize,
+        digits: snap.spec.digits,
+        maxSpreadPoints: this.config.maxSpreadPoints,
+        contractSize: snap.spec.contractSize,
+        minLot: snap.spec.minVolume,
+        maxLot: snap.spec.maxVolume,
+        lotStep: snap.spec.volumeStep,
+      });
+
+      await ctx.reply(
+        formatScalpingAnalysisMessage(
+          result,
+          this.scalpingEnabled,
+          this.feedMonitor.getSnapshot()
+        ),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        }
+      );
+    } catch (error) {
+      logger.error('Gagal menjalankan /scalp', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal menjalankan analisa scalping: ${getErrorMessage(error)}`);
     }
   }
 
@@ -1163,7 +1798,7 @@ export class TelegramTradingBot {
   private async handleChart(ctx: Context, timeframe: Timeframe): Promise<void> {
     try {
       const { tick, candles, spec } = await this.snapshotService.fetchChartSnapshot(timeframe);
-      const [h4Raw, h1Raw, m15Raw, d1Raw, m5Raw, account] = await Promise.all([
+      const [h4Raw, h1Raw, m15Raw, d1Raw, m5Raw, m1Raw, account] = await Promise.all([
         timeframe === 'H4'
           ? Promise.resolve(candles)
           : this.provider.getCandles('H4', 220).catch(() => []),
@@ -1174,7 +1809,14 @@ export class TelegramTradingBot {
           ? Promise.resolve(candles)
           : this.provider.getCandles('M15', 220).catch(() => []),
         this.provider.getCandles('D1', 60).catch(() => []),
-        this.provider.getCandles('M5', 120).catch(() => []),
+        timeframe === 'M5'
+          ? Promise.resolve(candles)
+          : this.provider.getCandles('M5', 160).catch(() => []),
+        timeframe === 'M1'
+          ? Promise.resolve(candles)
+          : timeframe === 'M5'
+            ? this.provider.getCandles('M1', 120).catch(() => [])
+            : Promise.resolve([]),
         this.provider.getAccountInfo().catch(() => null),
       ]);
 
@@ -1234,22 +1876,59 @@ export class TelegramTradingBot {
         }
       }
 
+      const scalpValidation =
+        (timeframe === 'M1' || timeframe === 'M5') && m5Raw.length >= 22 && m15Raw.length >= 20
+          ? await this.scalpingValidator
+              .validate({
+                symbol: spec.symbol,
+                tick,
+                m1Candles: m1Raw,
+                m5Candles: m5Raw,
+                m15Candles: m15Raw,
+                h1Candles: h1Raw,
+                h4Candles: h4Raw,
+                d1Candles: d1Raw,
+                equityUsd,
+                riskPercent: this.config.scalpRiskPercent,
+                pointSize: spec.pointSize,
+                digits: spec.digits,
+                maxSpreadPoints: this.config.maxSpreadPoints,
+                contractSize: spec.contractSize,
+                minLot: spec.minVolume,
+                maxLot: spec.maxVolume,
+                lotStep: spec.volumeStep,
+                nowMs: tick.timestampMs,
+              })
+              .catch(() => null)
+          : null;
+
       const tradeLevels =
-        validation && (validation.decision === 'BUY' || validation.decision === 'SELL') && validation.signal
+        scalpValidation && (scalpValidation.decision === 'BUY' || scalpValidation.decision === 'SELL') && scalpValidation.signal
           ? {
-              side: validation.signal.side,
-              entry: validation.signal.entry,
-              stopLoss: validation.signal.stopLoss,
-              takeProfit1: validation.signal.takeProfit1,
+              side: scalpValidation.signal.side,
+              entry: scalpValidation.signal.entry,
+              stopLoss: scalpValidation.signal.stopLoss,
+              takeProfit1: scalpValidation.signal.takeProfit1,
             }
-          : validation && validation.decision === 'WAIT_RETEST' && validation.retestPlan
+          : validation && (validation.decision === 'BUY' || validation.decision === 'SELL') && validation.signal
             ? {
-                side: validation.retestPlan.side,
-                entry: validation.retestPlan.idealEntry,
-                stopLoss: validation.retestPlan.stopLoss,
-                takeProfit1: validation.retestPlan.takeProfit1,
+                side: validation.signal.side,
+                entry: validation.signal.entry,
+                stopLoss: validation.signal.stopLoss,
+                takeProfit1: validation.signal.takeProfit1,
               }
-            : null;
+            : validation && validation.decision === 'WAIT_RETEST' && validation.retestPlan
+              ? {
+                  side: validation.retestPlan.side,
+                  entry: validation.retestPlan.idealEntry,
+                  stopLoss: validation.retestPlan.stopLoss,
+                  takeProfit1: validation.retestPlan.takeProfit1,
+                }
+              : null;
+      const setupLabel =
+        scalpValidation && scalpValidation.signal
+          ? scalpValidation.decisionLabel
+          : validation?.decisionLabel ?? tradeLevels?.side;
 
       const pngBuffer = await this.chartService.renderCandlestickPng({
         symbol: spec.symbol,
@@ -1277,7 +1956,7 @@ export class TelegramTradingBot {
           ? nearestResistance.toFixed(digits)
           : 'N/A';
       const setupLine = tradeLevels
-        ? `• Setup ${validation?.decisionLabel ?? tradeLevels.side}: Entry <code>${tradeLevels.entry.toFixed(digits)}</code> | SL <code>${tradeLevels.stopLoss.toFixed(digits)}</code> | TP1 <code>${tradeLevels.takeProfit1.toFixed(digits)}</code>`
+        ? `• Setup ${setupLabel}: Entry <code>${tradeLevels.entry.toFixed(digits)}</code> | SL <code>${tradeLevels.stopLoss.toFixed(digits)}</code> | TP1 <code>${tradeLevels.takeProfit1.toFixed(digits)}</code>`
         : null;
       const caption = [
         `<b>📈 Chart XAU/USD (${spec.symbol}) — ${timeframe}</b>`,

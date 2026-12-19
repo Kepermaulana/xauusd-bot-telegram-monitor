@@ -10,6 +10,7 @@ import { ForensicReport } from '../engine/forensicAnalyzer.js';
 import { FundamentalAnalysisResult } from '../engine/fundamentalAnalyzer.js';
 import { LotCalculationResult, XAUUSD_CONTRACT_SIZE_OZ } from '../engine/RiskCalculator.js';
 import { LiveAdvisory, MarketOverview } from '../engine/liveAdvisory.js';
+import { ScalpingValidationResult } from '../engine/scalpingEngine.js';
 import { SessionEvaluation } from '../engine/sessionFilter.js';
 import {
   SessionReminderTrigger,
@@ -28,6 +29,7 @@ import {
   AccountSnapshot,
   MarketTick,
   normalizeSpreadToStandardPoints,
+  ProviderResourceUsage,
   roundPrice,
 } from '../providers/IMarketDataProvider.js';
 import { deriveDigitsFromPoint } from '../providers/symbolResolver.js';
@@ -95,15 +97,16 @@ export function formatStartMessage(
     '',
     '<b>Perintah Tersedia:</b>',
     '• /analisa — Analisa 2-Tier + Rapor 4 Syarat &amp; Skor Confluence',
+    '• /scalp [on|off|set|test] — Analisa &amp; Sinyal Scalping (default TP $12 / SL $12)',
     '• /forensic [HH:MM-HH:MM] — Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)',
     '• /mode [strict|balanced] — Ganti mode strategi (Strict / Balanced)',
-    '• /feed — Cek status koneksi live akun Real FBS, latency &amp; kontrak',
+    '• /feed — Cek status koneksi live data feed, latency &amp; kontrak',
     '• /live on | off — Pantauan harga &amp; saran real-time otomatis',
     '• /sesi [on|off|test] — Pengingat Sesi London (14:30–17:00) &amp; Overlap NY (19:30–22:30 WIB)',
     '• /news — Jadwal berita High-Impact USD hari ini (WIB)',
     '• /macro — Lihat/ubah bias The Fed &amp; Safe Haven',
     '• /price atau /xau — Harga live, Spread, Trend H4/H1, RSI, ATR &amp; Bias',
-    '• /chart [M15|H1|H4] — Gambar candlestick + EMA 50/200 &amp; S/R',
+    '• /chart [M1|M5|M15|H1|H4] — Gambar candlestick + EMA &amp; S/R',
     '• /setalert &lt;harga&gt; — Pasang alert harga (contoh: <code>/setalert 2650</code>)',
     '• /alerts — Lihat daftar alert aktif',
     '• /delalert &lt;id&gt; — Hapus alert berdasarkan ID',
@@ -847,7 +850,8 @@ export function formatMacroMessage(fundamental: FundamentalAnalysisResult): stri
 
 export function formatFeedStatusMessage(
   feed: FeedHealthSnapshot,
-  account?: AccountSnapshot
+  account?: AccountSnapshot,
+  resourceUsage?: ProviderResourceUsage
 ): string {
   const statusBadge =
     feed.status === 'HEALTHY'
@@ -863,9 +867,22 @@ export function formatFeedStatusMessage(
   const latencyLabel =
     feed.lastLatencyMs !== null ? `${feed.lastLatencyMs} ms` : 'N/A';
 
+  const feedHeader =
+    feed.source === 'DERIV_LIVE'
+      ? '<b>🔌 STATUS KONEKSI FEED DERIV (READ-ONLY)</b>'
+      : feed.source === 'CTRADER_LIVE'
+        ? '<b>🔌 STATUS KONEKSI FEED cTRADER OPEN API</b>'
+        : '<b>🔌 STATUS KONEKSI FEED &amp; AKUN MT5</b>';
+  const feedModeBadge =
+    feed.source === 'DERIV_LIVE'
+      ? '<code>[MODE: READ-ONLY PUBLIC FEED]</code>'
+      : feed.source === 'CTRADER_LIVE'
+        ? '<code>[MODE: READ-ONLY ADVISORY v1]</code>'
+        : '<code>[MODE: READ-ONLY (Investor Password Only)]</code>';
+
   const lines = [
-    '<b>🔌 STATUS KONEKSI FEED &amp; AKUN MT5</b>',
-    '<code>[MODE: READ-ONLY (Investor Password Only)]</code>',
+    feedHeader,
+    feedModeBadge,
     '',
     `• Status Feed: ${statusBadge}`,
     `• Sumber Aktif: <b>${escapeHtml(formatFeedSourceLabel(feed.source))}</b> (<code>${escapeHtml(feed.providerName)}</code>)`,
@@ -883,6 +900,22 @@ export function formatFeedStatusMessage(
       '<b>Info Akun Broker (Read-Only):</b>',
       `• Server / Broker: <code>${escapeHtml(account.server ?? 'N/A')}</code> (${escapeHtml(account.broker ?? 'N/A')})`,
       `• Tipe Akun: <b>${escapeHtml(account.accountType ?? 'N/A')}</b> | Balance: <b>$${account.balance.toFixed(2)}</b> | Equity: <b>$${account.equity.toFixed(2)}</b>`
+    );
+  }
+
+  if (resourceUsage) {
+    const dailyCapLabel =
+      resourceUsage.maxCallsPerDay > 0 ? String(resourceUsage.maxCallsPerDay) : '∞';
+    const cooldownLabel =
+      resourceUsage.cooldownRemainingSec > 0
+        ? `⏳ Cooldown ${resourceUsage.cooldownRemainingSec} dtk`
+        : '🟢 Aman';
+    lines.push(
+      '',
+      '<b>Proteksi Resource &amp; Kuota API:</b>',
+      `• Mode Koneksi: <code>${escapeHtml(resourceUsage.mode)}</code>${resourceUsage.weekendUndeployed ? ' (Standby Akhir Pekan)' : ''}`,
+      `• Pemakaian REST/RPC: <b>${resourceUsage.callsLastMinute}/${resourceUsage.maxCallsPerMinute}</b> /mnt | <b>${resourceUsage.callsLastHour}/${resourceUsage.maxCallsPerHour}</b> /jam | <b>${resourceUsage.callsToday}/${dailyCapLabel}</b> /hari`,
+      `• Cache Hits: <b>${resourceUsage.cacheHits}x</b> | HTTP 429: <b>${resourceUsage.total429Count}x</b> | Status: ${cooldownLabel}`
     );
   }
 
@@ -1133,5 +1166,135 @@ export function formatPreNewsBreakEvenReminderMessage(params: {
     livePriceLine,
     '',
     '⚠️ <i>Jika posisi masih berjalan dan sudah profit, segera geser Stop Loss ke titik impas (Break-Even / SL+) atau amankan sebagian profit di MT5 sebelum spread melebar.</i>',
+  ].join('\n');
+}
+
+function formatScalpingProtectionLines(result: ScalpingValidationResult): string[] {
+  const icon = (ok: boolean) => (ok ? '✅' : '❌');
+  const p = result.protections;
+  const m = result.metrics;
+  const digits = result.digits;
+  const vwapStr = m.vwap !== null ? m.vwap.toFixed(digits) : 'N/A';
+  const supStr = m.nearestSupport !== null ? m.nearestSupport.toFixed(digits) : 'N/A';
+  const resStr = m.nearestResistance !== null ? m.nearestResistance.toFixed(digits) : 'N/A';
+  const headroomStr = m.headroomUsd !== null ? `$${m.headroomUsd.toFixed(2)}` : 'Terbuka';
+
+  return [
+    '<b>🛡️ Rapor Proteksi &amp; Kondisi Chart:</b>',
+    `${icon(p.spreadOk)} Spread: <b>${result.spreadPoints}/${result.maxSpreadPoints} pts</b> (Median ${result.tickMicrostructure.medianSpreadPoints} pts)`,
+    `${icon(p.newsOk && p.sessionOk)} Kalender &amp; Sesi: <b>${escapeHtml(result.session.displayLabel)}</b> | News: <b>${escapeHtml(result.calendar.status)}</b>`,
+    `${icon(p.volatilityOk)} Volatilitas: ATR M5 <b>$${m.m5Atr14.toFixed(2)}</b> | M15 <b>$${m.m15Atr14.toFixed(2)}</b> | H1 <b>$${m.h1Atr14.toFixed(2)}</b>`,
+    `${icon(p.rsiOk && p.overextensionOk)} Momentum &amp; Anti-Pucuk: RSI M5 <b>${m.m5Rsi14.toFixed(1)}</b> | M15 <b>${m.m15Rsi14.toFixed(1)}</b>`,
+    `${icon(p.headroomOk)} S/R &amp; VWAP: S <code>${supStr}</code> / R <code>${resStr}</code> | VWAP <code>${vwapStr}</code> | Ruang: <b>${headroomStr}</b>`,
+    `${icon(p.tickFlowOk)} Trend &amp; Flow: M1 <b>${m.m1Trend}</b> | M5 <b>${m.m5Trend}</b> | M15 <b>${m.m15Trend}</b> | H1 <b>${m.h1Trend}</b>`,
+  ];
+}
+
+export function formatScalpingSignalNotification(
+  result: ScalpingValidationResult,
+  feed?: FeedHealthSnapshot
+): string {
+  const digits = result.digits;
+  const isBuy = result.decision === 'BUY';
+  const sideEmoji = isBuy ? '🟢' : '🔴';
+  const moveVerb = isBuy ? 'NAIK' : 'TURUN';
+  const tpSign = isBuy ? '+' : '-';
+  const entry = result.entry ?? (isBuy ? result.tick.ask : result.tick.bid);
+  const takeProfit =
+    result.takeProfit ?? (isBuy ? entry + result.tpUsd : entry - result.tpUsd);
+  const stopLoss =
+    result.stopLoss ?? (isBuy ? entry - result.slUsd : entry + result.slUsd);
+  const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
+  const perMinLot = roundPrice(result.tpUsd * 0.01 * result.contractSize, 2);
+  const perMinLotSl = roundPrice(result.slUsd * 0.01 * result.contractSize, 2);
+
+  return [
+    `${sideEmoji} ⚡ <b>${result.decisionLabel} — ${escapeHtml(result.tick.symbol)}</b>`,
+    result.isSimulation
+      ? '<code>[SIMULASI TEST SCALPING • READ-ONLY]</code>'
+      : '<code>[AUTO SCALPING ADVISORY • READ-ONLY]</code>',
+    ...(badge ? [badge] : []),
+    '',
+    `📊 <b>Analisa Chart:</b> Harga berpotensi <b>${moveVerb}</b> menuju <b>${takeProfit.toFixed(digits)}</b> (${tpSign}$${result.tpUsd.toFixed(2)})`,
+    `🎯 <b>Skor Scalping: ${result.confidenceScore.total}/100</b> (Tren ${result.confidenceScore.trendScore}/30 | Trigger ${result.confidenceScore.triggerScore}/30 | RSI ${result.confidenceScore.momentumScore}/15 | Flow ${result.confidenceScore.structureAndFlowScore}/25)`,
+    '',
+    '<b>Rencana Eksekusi Manual:</b>',
+    `• Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${result.spreadPoints} pts</b>`,
+    `• Entry (${isBuy ? 'Ask' : 'Bid'}): <b>${entry.toFixed(digits)}</b>`,
+    `• Take Profit (TP): <b>${takeProfit.toFixed(digits)}</b> (+$${result.tpUsd.toFixed(2)} / ${result.tpPoints} pts)`,
+    `• Stop Loss (SL): <b>${stopLoss.toFixed(digits)}</b> (-$${result.slUsd.toFixed(2)} / ${result.slPoints} pts)`,
+    `• Risk / Reward: <b>1 : ${result.rrr.toFixed(1)}</b>`,
+    `• Rekomendasi Lot (${result.effectiveRiskPercent}% Risk, ${result.contractSize} oz): <b>${result.recommendedLot.toFixed(2)} lot</b> (Target +$${result.projectedProfitUsd.toFixed(2)} | Risiko -$${result.projectedLossUsd.toFixed(2)})`,
+    `• Acuan 0.01 Lot: TP <b>+$${perMinLot.toFixed(2)}</b> | SL <b>-$${perMinLotSl.toFixed(2)}</b>`,
+    ...(result.minLotClamped
+      ? [
+          `⚠️ <i>Lot terkunci min broker 0.01 (risiko aktual ~${result.actualRiskPercent.toFixed(2)}% = $${result.projectedLossUsd.toFixed(2)}).</i>`,
+        ]
+      : []),
+    '',
+    '<b>Alasan Chart &amp; Teknikal:</b>',
+    ...result.reasons.map((r) => `• ${escapeHtml(r)}`),
+    '',
+    ...formatScalpingProtectionLines(result),
+    '',
+    `🕒 ${escapeHtml(result.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatScalpingAnalysisMessage(
+  result: ScalpingValidationResult,
+  scalpAutoEnabled: boolean,
+  feed?: FeedHealthSnapshot
+): string {
+  if (result.decision === 'BUY' || result.decision === 'SELL') {
+    const signalHtml = formatScalpingSignalNotification(result, feed);
+    return `${signalHtml}\n• Auto-Scalp Monitor: <b>${scalpAutoEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`;
+  }
+
+  const digits = result.digits;
+  const badge = formatFeedBadgeLine(feed, result.tick.timestampMs);
+  const autoTag = scalpAutoEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF';
+
+  return [
+    `🟡 ⚡ <b>ANALISA SCALPING — WAIT &amp; SEE (${escapeHtml(result.tick.symbol)})</b>`,
+    `<code>[MODE: READ-ONLY ADVISORY • TP $${result.tpUsd.toFixed(2)} / SL $${result.slUsd.toFixed(2)}]</code>`,
+    ...(badge ? [badge] : []),
+    '',
+    `💵 Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${result.spreadPoints} pts</b>`,
+    `🎯 <b>Skor Scalping: ${result.confidenceScore.total}/100</b> (Min ${result.confidenceScore.minRequiredScore}/100 | Tren ${result.confidenceScore.trendScore}/30 | Trigger ${result.confidenceScore.triggerScore}/30 | RSI ${result.confidenceScore.momentumScore}/15 | Flow ${result.confidenceScore.structureAndFlowScore}/25)`,
+    `• Auto-Scalp Monitor: <b>${autoTag}</b> | Target: <b>TP $${result.tpUsd.toFixed(2)}</b> / <b>SL $${result.slUsd.toFixed(2)}</b> (1:${result.rrr.toFixed(1)})`,
+    '',
+    '<b>Alasan Tahan Entry (Proteksi Kerugian):</b>',
+    ...result.reasons.map((r) => `• ${escapeHtml(r)}`),
+    '',
+    ...formatScalpingProtectionLines(result),
+    '',
+    '💡 <i>Gunakan <code>/scalp set 10 10</code> untuk ubah TP/SL ($) atau <code>/scalp test</code> untuk simulasi sinyal.</i>',
+    `🕒 ${escapeHtml(result.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatScalpingConfigMessage(params: {
+  enabled: boolean;
+  tpUsd: number;
+  slUsd: number;
+  updatedAtWib: string;
+}): string {
+  const rrr = params.slUsd > 0 ? roundPrice(params.tpUsd / params.slUsd, 2) : 1;
+  return [
+    '<b>⚡ PENGATURAN SCALPING XAU/USD</b>',
+    '',
+    `• Auto-Scalp Monitor: <b>${params.enabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`,
+    `• Take Profit (TP): <b>$${params.tpUsd.toFixed(2)}</b> pergerakan harga`,
+    `• Stop Loss (SL): <b>$${params.slUsd.toFixed(2)}</b> pergerakan harga`,
+    `• Risk / Reward: <b>1 : ${rrr.toFixed(1)}</b>`,
+    '',
+    '<b>Perintah Cepat:</b>',
+    '• <code>/scalp</code> — Analisa peluang scalping saat ini',
+    '• <code>/scalp on</code> / <code>/scalp off</code> — Nyalakan / matikan sinyal otomatis',
+    '• <code>/scalp set &lt;tp&gt; [sl]</code> — Atur jarak TP &amp; SL ($), misal <code>/scalp set 10 10</code>',
+    '• <code>/scalp test [buy|sell]</code> — Kirim simulasi sinyal scalping',
+    '',
+    `🕒 Diperbarui: ${escapeHtml(params.updatedAtWib)}`,
   ].join('\n');
 }

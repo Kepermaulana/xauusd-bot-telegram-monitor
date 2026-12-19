@@ -232,7 +232,7 @@ export function analyzeForensicWindow(params: {
     };
     return {
       available: false,
-      reason: `Data candle historis belum mencakup rentang ${chosenDateKey} ${windowLabel}. Pastikan EA MT5 Push aktif atau coba rentang waktu yang tersedia di buffer.`,
+      reason: `Data candle historis belum mencakup rentang ${chosenDateKey} ${windowLabel}. Pastikan koneksi feed data aktif atau coba rentang waktu yang tersedia di buffer.`,
       symbol: params.symbol,
       dateKey: chosenDateKey,
       windowLabel,

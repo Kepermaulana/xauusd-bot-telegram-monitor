@@ -68,6 +68,8 @@ export const SESSION_REMINDER_WINDOWS: readonly SessionReminderWindow[] = [
 export class SessionReminderTracker {
   private readonly stateStore?: SqliteStateStore;
   private readonly lastSentDateByWindow: Partial<Record<SessionReminderId, string>> = {};
+  private inFlightKey: string | null = null;
+  private readonly lastFailedAtByKey = new Map<string, number>();
 
   constructor(stateStore?: SqliteStateStore) {
     this.stateStore = stateStore;
@@ -127,7 +129,52 @@ export class SessionReminderTracker {
     };
   }
 
+  /**
+   * Acquires a single-flight delivery slot for the current active session reminder,
+   * suppressing duplicate retries while delivery is in-flight or within retryCooldownMs after failure.
+   */
+  public beginDelivery(
+    nowMs: number = Date.now(),
+    options?: { enabled?: boolean; retryCooldownMs?: number }
+  ): SessionReminderTrigger | null {
+    const pending = this.checkPendingReminder(nowMs, { enabled: options?.enabled });
+    if (!pending) {
+      return null;
+    }
+
+    const key = `${pending.window.id}:${pending.dateKey}`;
+    if (this.inFlightKey === key) {
+      return null;
+    }
+
+    const retryCooldownMs = options?.retryCooldownMs ?? 120_000;
+    const lastFailedAt = this.lastFailedAtByKey.get(key);
+    if (lastFailedAt !== undefined && nowMs - lastFailedAt < retryCooldownMs) {
+      return null;
+    }
+
+    this.inFlightKey = key;
+    return pending;
+  }
+
+  public markDeliveryFailed(
+    windowId: SessionReminderId,
+    dateKey: string,
+    nowMs: number = Date.now()
+  ): void {
+    const key = `${windowId}:${dateKey}`;
+    if (this.inFlightKey === key) {
+      this.inFlightKey = null;
+    }
+    this.lastFailedAtByKey.set(key, nowMs);
+  }
+
   public markSent(windowId: SessionReminderId, dateKey: string, nowMs: number = Date.now()): void {
+    const key = `${windowId}:${dateKey}`;
+    if (this.inFlightKey === key) {
+      this.inFlightKey = null;
+    }
+    this.lastFailedAtByKey.delete(key);
     this.lastSentDateByWindow[windowId] = dateKey;
     this.stateStore?.setJson<PersistedSessionReminderState>(
       SESSION_REMINDERS_KEY,

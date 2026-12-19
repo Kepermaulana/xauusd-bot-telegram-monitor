@@ -33,6 +33,13 @@ function explainConnectionError(providerName: string, message: string): string[]
     hints.push('Pastikan aplikasi MT5 Desktop terbuka & login ke akun FBS (Investor Password).');
     hints.push('Pastikan EA mql5/XAU_MonitorBridge.mq5 terpasang di chart XAU/USD & AutoTrading/WebRequest aktif.');
     hints.push('Pastikan BRIDGE_API_KEY di .env sama persis dengan InpApiKey di MT5, dan URL http://127.0.0.1:8787 sudah diizinkan.');
+  } else if (providerName === 'ctrader') {
+    hints.push('Pastikan CTRADER_CLIENT_ID, CTRADER_CLIENT_SECRET, dan CTRADER_ACCESS_TOKEN valid di .env.');
+    hints.push('Pastikan Anda sudah memiliki minimal 1 akun Demo/Live cTrader yang sesuai dengan CTRADER_ENVIRONMENT (demo/live).');
+    hints.push('Jika token expired, generate ulang Access Token & Refresh Token lewat Playground di https://openapi.ctrader.com/.');
+  } else if (providerName === 'deriv') {
+    hints.push('Pastikan koneksi internet dapat menjangkau wss://api.derivws.com/trading/v1/options/ws/public.');
+    hints.push('Pastikan DERIV_APP_ID (default 1089) dan DERIV_SYMBOL (default frxXAUUSD) valid.');
   }
   if (message) {
     hints.push(`Detail error: ${message}`);
@@ -117,6 +124,14 @@ async function main(): Promise<void> {
     console.log(
       `   M15: ${candleCounts.M15} bars | H1: ${candleCounts.H1} bars | H4: ${candleCounts.H4} bars | D1: ${candleCounts.D1} bars`
     );
+    const usage = provider.getResourceUsage?.();
+    if (usage) {
+      const dayCap = usage.maxCallsPerDay > 0 ? String(usage.maxCallsPerDay) : 'unlimited';
+      console.log('6. Pemakaian Resource  :');
+      console.log(
+        `   Mode: ${usage.mode} | Calls: ${usage.callsLastMinute}/${usage.maxCallsPerMinute}/m, ${usage.callsLastHour}/${usage.maxCallsPerHour}/h, ${usage.callsToday}/${dayCap}/day | Cache Hits: ${usage.cacheHits}`
+      );
+    }
     console.log('--------------------------------------------------------------------');
     console.log('Cocokkan harga Bid/Ask di atas dengan MT5 Web Terminal:');
     console.log(`  ${config.mt5WebTerminalUrl}`);

@@ -3,7 +3,7 @@ import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 import { SymbolSpecification } from './IMarketDataProvider.js';
 
-export type FeedSource = 'METAAPI_LIVE' | 'MT5_BRIDGE_LIVE' | 'MOCK';
+export type FeedSource = 'METAAPI_LIVE' | 'MT5_BRIDGE_LIVE' | 'CTRADER_LIVE' | 'DERIV_LIVE' | 'MOCK';
 
 export type FeedStatus =
   | 'INITIALIZING'
@@ -67,6 +67,12 @@ export function mapProviderToFeedSource(providerName: string): FeedSource {
   if (providerName === 'mt5_bridge') {
     return 'MT5_BRIDGE_LIVE';
   }
+  if (providerName === 'ctrader') {
+    return 'CTRADER_LIVE';
+  }
+  if (providerName === 'deriv') {
+    return 'DERIV_LIVE';
+  }
   return 'MOCK';
 }
 
@@ -76,6 +82,10 @@ export function formatFeedSourceLabel(source: FeedSource): string {
       return 'LIVE FBS (MetaApi)';
     case 'MT5_BRIDGE_LIVE':
       return 'LIVE FBS (MT5 Bridge)';
+    case 'CTRADER_LIVE':
+      return 'LIVE cTrader Open API';
+    case 'DERIV_LIVE':
+      return 'LIVE Deriv Feed (Read-Only)';
     case 'MOCK':
       return 'MODE SIMULASI (MOCK)';
   }
