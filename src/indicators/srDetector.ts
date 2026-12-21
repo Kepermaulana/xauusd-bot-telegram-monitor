@@ -1,5 +1,5 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
-import { Candle, roundPrice } from '../providers/IMarketDataProvider.js';
+import { Candle, roundPrice, TIMEFRAME_MS } from '../providers/IMarketDataProvider.js';
 
 export interface SRDetectionResult {
   supports: number[];
@@ -11,13 +11,53 @@ export interface SRDetectionResult {
   isAtResistance: boolean;
 }
 
-function extractPivotLevels(candles: Candle[]): { highs: number[]; lows: number[] } {
+interface PivotCandidate {
+  price: number;
+  timeMs: number;
+}
+
+function extractPivotLevels(
+  candles: Candle[],
+  options?: {
+    excludeBroken?: boolean;
+    tfMs?: number;
+    confirmCandles?: Candle[];
+  }
+): { highs: number[]; lows: number[] } {
   const highs: number[] = [];
   const lows: number[] = [];
 
   if (candles.length < 5) {
     return { highs, lows };
   }
+
+  const excludeBroken = options?.excludeBroken ?? false;
+  const tfMs = options?.tfMs ?? 0;
+  const confirmCandles = options?.confirmCandles ?? [];
+
+  const isBrokenAfter = (
+    pivot: PivotCandidate,
+    pivotIdx: number,
+    kind: 'HIGH' | 'LOW'
+  ): boolean => {
+    for (let j = pivotIdx + 1; j < candles.length; j++) {
+      if (kind === 'HIGH' ? candles[j].close > pivot.price : candles[j].close < pivot.price) {
+        return true;
+      }
+    }
+    if (confirmCandles.length > 0 && tfMs > 0) {
+      const closedAfterMs = pivot.timeMs + tfMs;
+      for (const bar of confirmCandles) {
+        if (bar.timeMs < closedAfterMs) {
+          continue;
+        }
+        if (kind === 'HIGH' ? bar.close > pivot.price : bar.close < pivot.price) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   for (let i = 2; i < candles.length - 2; i++) {
     const c = candles[i];
@@ -27,7 +67,9 @@ function extractPivotLevels(candles: Candle[]): { highs: number[]; lows: number[
       c.high > candles[i + 1].high &&
       c.high >= candles[i + 2].high
     ) {
-      highs.push(c.high);
+      if (!excludeBroken || !isBrokenAfter({ price: c.high, timeMs: c.timeMs }, i, 'HIGH')) {
+        highs.push(c.high);
+      }
     }
     if (
       c.low < candles[i - 1].low &&
@@ -35,7 +77,9 @@ function extractPivotLevels(candles: Candle[]): { highs: number[]; lows: number[
       c.low < candles[i + 1].low &&
       c.low <= candles[i + 2].low
     ) {
-      lows.push(c.low);
+      if (!excludeBroken || !isBrokenAfter({ price: c.low, timeMs: c.timeMs }, i, 'LOW')) {
+        lows.push(c.low);
+      }
     }
   }
 
@@ -66,6 +110,7 @@ export function detectH4H1SupportResistance(params: {
   referencePrice: number;
   atr14: number;
   probeCandle?: Candle | null;
+  excludeBrokenPivots?: boolean;
 }): SRDetectionResult {
   const zoneTolerance = roundPrice(
     Math.max(
@@ -78,9 +123,16 @@ export function detectH4H1SupportResistance(params: {
 
   const h4Slice = params.h4Candles.slice(-STRATEGY_CONFIG.sr.h4Lookback);
   const h1Slice = params.h1Candles.slice(-STRATEGY_CONFIG.sr.h1Lookback);
+  const excludeBroken = params.excludeBrokenPivots ?? false;
 
-  const h4Pivots = extractPivotLevels(h4Slice);
-  const h1Pivots = extractPivotLevels(h1Slice);
+  const h4Pivots = extractPivotLevels(h4Slice, {
+    excludeBroken,
+    tfMs: TIMEFRAME_MS.H4,
+    confirmCandles: h1Slice,
+  });
+  const h1Pivots = extractPivotLevels(h1Slice, {
+    excludeBroken,
+  });
 
   const allHighs = [...h4Pivots.highs, ...h1Pivots.highs];
   const allLows = [...h4Pivots.lows, ...h1Pivots.lows];

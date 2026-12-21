@@ -13,7 +13,7 @@ import {
   DecisionValidator,
 } from './engine/decisionValidator.js';
 import { EconomicCalendarService } from './engine/economicCalendar.js';
-import { buildLiveAdvisoryFromValidation } from './engine/liveAdvisory.js';
+import { buildLiveAdvisoryFromValidation, LiveAdvisory } from './engine/liveAdvisory.js';
 import { MacroContextStore } from './engine/macroContextStore.js';
 import { dispatchPendingPreNewsReminders } from './engine/preNewsPositioning.js';
 import { SessionReminderTracker } from './engine/sessionReminder.js';
@@ -136,9 +136,27 @@ async function bootstrap(): Promise<void> {
   await bot.start();
 
   let pollingInFlight = false;
+  let liveSyncInFlight = false;
   let isShuttingDown = false;
   let lastPreNewsFailureAtMs = 0;
   const pollTimeoutMs = Math.max(config.pollIntervalMs * 3, 25_000);
+
+  const dispatchLiveMonitorNonBlocking = (advisory: LiveAdvisory | null): void => {
+    if (!advisory || liveSyncInFlight || isShuttingDown) {
+      return;
+    }
+    liveSyncInFlight = true;
+    void bot
+      .syncLiveMonitor(advisory)
+      .catch((err: unknown) => {
+        logger.warn('Gagal menyinkronkan Live Monitor di background', {
+          error: getErrorMessage(err),
+        });
+      })
+      .finally(() => {
+        liveSyncInFlight = false;
+      });
+  };
 
   const runPollingCycle = async (): Promise<void> => {
     if (provider.onMarketScheduleCheck) {
@@ -296,6 +314,7 @@ async function bootstrap(): Promise<void> {
     }
 
     let cycleContextValidation: DecisionValidationResult | null = sharedValidation;
+    let liveAdvisory: LiveAdvisory | null = null;
     if (bot.isLiveMonitorEnabled()) {
       const liveValidation =
         sharedValidation ??
@@ -318,12 +337,11 @@ async function bootstrap(): Promise<void> {
           lotStep: snap.spec.volumeStep,
         }));
       cycleContextValidation = liveValidation;
-      const advisory = buildLiveAdvisoryFromValidation(liveValidation, {
+      liveAdvisory = buildLiveAdvisoryFromValidation(liveValidation, {
         m15Candles: snap.m15,
         pointSize: snap.spec.pointSize,
         digits: snap.spec.digits,
       });
-      await bot.syncLiveMonitor(advisory);
     }
 
     if (shouldRunAutoScalp && snap.m5.length >= 22) {
@@ -404,50 +422,51 @@ async function bootstrap(): Promise<void> {
       }
     }
 
-    if (!autoCheck) {
-      return;
-    }
+    if (autoCheck) {
+      const sendVolatilitySafe = async (msg: string): Promise<void> => {
+        try {
+          await bot.sendVolatilityAlert(msg);
+        } catch (err) {
+          logger.warn('Gagal mengirim alert volatilitas/retest ke Telegram', {
+            error: getErrorMessage(err),
+          });
+        }
+      };
 
-    const sendVolatilitySafe = async (msg: string): Promise<void> => {
-      try {
-        await bot.sendVolatilityAlert(msg);
-      } catch (err) {
-        logger.warn('Gagal mengirim alert volatilitas/retest ke Telegram', {
-          error: getErrorMessage(err),
-        });
+      if (autoCheck.blackoutAlertMessage) {
+        await sendVolatilitySafe(autoCheck.blackoutAlertMessage);
       }
-    };
 
-    if (autoCheck.blackoutAlertMessage) {
-      await sendVolatilitySafe(autoCheck.blackoutAlertMessage);
-    }
-
-    if (autoCheck.overextendedAlertMessage) {
-      await sendVolatilitySafe(autoCheck.overextendedAlertMessage);
-    }
-
-    if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
-      await sendVolatilitySafe(autoCheck.retestAlertMessage);
-    }
-
-    if (autoCheck.emittedSignal) {
-      dispatcher.emitSignal(autoCheck.emittedSignal);
-      try {
-        await bot.send3StageDecision(autoCheck.validation);
-        logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
-          symbol: autoCheck.emittedSignal.symbol,
-          side: autoCheck.emittedSignal.side,
-          entry: autoCheck.emittedSignal.entry,
-          rrr: autoCheck.emittedSignal.rrr,
-        });
-      } catch (err) {
-        logger.warn('Gagal mengirim sinyal 3-Tahap ke Telegram', {
-          error: getErrorMessage(err),
-        });
+      if (autoCheck.overextendedAlertMessage) {
+        await sendVolatilitySafe(autoCheck.overextendedAlertMessage);
       }
-    } else if (autoCheck.suppressedReason) {
-      logger.debug('3-Stage validator hold', { reason: autoCheck.suppressedReason });
+
+      if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
+        await sendVolatilitySafe(autoCheck.retestAlertMessage);
+      }
+
+      if (autoCheck.emittedSignal) {
+        dispatcher.emitSignal(autoCheck.emittedSignal);
+        try {
+          await bot.send3StageDecision(autoCheck.validation);
+          logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
+            symbol: autoCheck.emittedSignal.symbol,
+            side: autoCheck.emittedSignal.side,
+            entry: autoCheck.emittedSignal.entry,
+            rrr: autoCheck.emittedSignal.rrr,
+          });
+        } catch (err) {
+          logger.warn('Gagal mengirim sinyal 3-Tahap ke Telegram', {
+            error: getErrorMessage(err),
+          });
+        }
+      } else if (autoCheck.suppressedReason) {
+        logger.debug('3-Stage validator hold', { reason: autoCheck.suppressedReason });
+      }
     }
+
+    // Sync Live Monitor non-blocking after priority signal checks so slow Telegram edits never delay signals
+    dispatchLiveMonitorNonBlocking(liveAdvisory);
   };
 
   const pollTimer = setInterval(() => {
@@ -469,7 +488,7 @@ async function bootstrap(): Promise<void> {
 
   const waitForPollingDrain = async (maxWaitMs = 5000): Promise<void> => {
     const deadline = Date.now() + maxWaitMs;
-    while (pollingInFlight && Date.now() < deadline) {
+    while ((pollingInFlight || liveSyncInFlight) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };

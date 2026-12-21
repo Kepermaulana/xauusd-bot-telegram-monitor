@@ -590,8 +590,13 @@ function evaluateSideCandidate(params: {
   m5BearishPattern: string | null;
   m5Trend: StructureTrend;
   m15Trend: StructureTrend;
+  m15Last: Candle | null;
+  m15Prev: Candle | null;
   m15Close: number | null;
+  m15Ema9: number | null;
+  prevM15Ema9: number | null;
   m15Ema20: number | null;
+  prevM15Ema20: number | null;
   m15Ema50: number | null;
   m15Rsi14: number;
   m15Atr14: number;
@@ -650,8 +655,13 @@ function evaluateSideCandidate(params: {
     m5Ema21,
     m5Ema50,
     m5Last,
+    m15Last,
+    m15Prev,
     m15Close,
+    m15Ema9,
+    prevM15Ema9,
     m15Ema20,
+    prevM15Ema20,
     m15Ema50,
     h1Close,
     h1Ema20,
@@ -666,6 +676,18 @@ function evaluateSideCandidate(params: {
     (isBuy
       ? m5Last.close > m5Ema9 && m5Ema9 > m5Ema21 && m5Ema21 > m5Ema50
       : m5Last.close < m5Ema9 && m5Ema9 < m5Ema21 && m5Ema21 < m5Ema50);
+  const m5FastRibbonAligned =
+    m5Ema9 !== null &&
+    m5Ema21 !== null &&
+    (isBuy
+      ? m5Last.close > m5Ema9 && m5Ema9 > m5Ema21 && (m5Ema50 === null || m5Last.close > m5Ema50)
+      : m5Last.close < m5Ema9 && m5Ema9 < m5Ema21 && (m5Ema50 === null || m5Last.close < m5Ema50));
+  const m5BreakThroughEmaAligned =
+    m5Ema9 !== null &&
+    m5Ema21 !== null &&
+    (isBuy
+      ? m5Last.close > m5Ema9 && m5Last.close > m5Ema21 && m5Last.close > m5Last.open
+      : m5Last.close < m5Ema9 && m5Last.close < m5Ema21 && m5Last.close < m5Last.open);
 
   if (m5Ema9 !== null && m5Ema21 !== null) {
     if (isBuy) {
@@ -697,39 +719,6 @@ function evaluateSideCandidate(params: {
     }
   }
 
-  const m15EmaSlopeAligned =
-    m15Ema20 !== null &&
-    m15Ema50 !== null &&
-    (isBuy ? m15Ema20 > m15Ema50 : m15Ema20 < m15Ema50);
-  const m15FullAligned =
-    m15Close !== null &&
-    m15EmaSlopeAligned &&
-    (isBuy ? m15Close > m15Ema20! : m15Close < m15Ema20!);
-  const m15Opposing =
-    m15Ema20 !== null &&
-    m15Ema50 !== null &&
-    (isBuy ? m15Ema20 < m15Ema50 : m15Ema20 > m15Ema50);
-  const insideM15Channel =
-    m15Ema50 === null || (isBuy ? m5Last.close > m15Ema50 : m5Last.close < m15Ema50);
-
-  if (m15Close !== null && m15Ema20 !== null && m15Ema50 !== null) {
-    if (isBuy) {
-      if (m15Close > m15Ema20 && m15Ema20 > m15Ema50) {
-        trendScore += 12;
-        reasons.push('Trend M15 (EMA 20 > 50) mendukung BUY');
-      } else if (m15Ema20 > m15Ema50 && m15Close > m15Ema50) {
-        trendScore += 6;
-      }
-    } else {
-      if (m15Close < m15Ema20 && m15Ema20 < m15Ema50) {
-        trendScore += 12;
-        reasons.push('Trend M15 (EMA 20 < 50) mendukung SELL');
-      } else if (m15Ema20 < m15Ema50 && m15Close < m15Ema50) {
-        trendScore += 6;
-      }
-    }
-  }
-
   // H1 effective bias combines EMA(20/50) with swing structure so steep H1 moves never lag as SIDEWAYS
   const h1EmaBullish =
     h1Close !== null &&
@@ -755,6 +744,76 @@ function evaluateSideCandidate(params: {
       (params.h1Trend === 'UPTREND' &&
         !h1EmaBearish &&
         (h1Ema50 === null || (h1Close !== null && h1Close > h1Ema50)));
+
+  const m15EmaSlopeAligned =
+    m15Ema20 !== null &&
+    m15Ema50 !== null &&
+    (isBuy ? m15Ema20 > m15Ema50 : m15Ema20 < m15Ema50);
+  const m15FullAligned =
+    m15Close !== null &&
+    m15EmaSlopeAligned &&
+    (isBuy ? m15Close > m15Ema20! : m15Close < m15Ema20!);
+  const m15Ema20Turning =
+    m15Ema20 !== null &&
+    prevM15Ema20 !== null &&
+    (isBuy ? m15Ema20 > prevM15Ema20 : m15Ema20 < prevM15Ema20);
+  const m15Ema9Turning =
+    m15Ema9 !== null &&
+    prevM15Ema9 !== null &&
+    (isBuy ? m15Ema9 > prevM15Ema9 : m15Ema9 < prevM15Ema9);
+  const m15MediumTurnAligned =
+    !isCounterH1 &&
+    m15Close !== null &&
+    m15Ema20 !== null &&
+    (isBuy ? m15Close > m15Ema20 : m15Close < m15Ema20) &&
+    (m15Ema20Turning ||
+      (m15Last !== null &&
+        m15Prev !== null &&
+        (isBuy ? m15Last.close > m15Prev.high : m15Last.close < m15Prev.low)));
+  const m15FastTurnAligned =
+    !isCounterH1 &&
+    m15Close !== null &&
+    m15Ema9 !== null &&
+    m15Ema9Turning &&
+    (isBuy ? m15Close > m15Ema9 : m15Close < m15Ema9);
+  const m15EffectiveAligned =
+    m15FullAligned || m15MediumTurnAligned || m15FastTurnAligned;
+  const m15Opposing =
+    m15Ema20 !== null &&
+    m15Ema50 !== null &&
+    (isBuy ? m15Ema20 < m15Ema50 : m15Ema20 > m15Ema50);
+  const insideM15Channel =
+    m15Ema50 === null || (isBuy ? m5Last.close > m15Ema50 : m5Last.close < m15Ema50);
+
+  if (m15Close !== null && m15Ema20 !== null && m15Ema50 !== null) {
+    if (isBuy) {
+      if (m15Close > m15Ema20 && m15Ema20 > m15Ema50) {
+        trendScore += 12;
+        reasons.push('Trend M15 (EMA 20 > 50) mendukung BUY');
+      } else if (m15Ema20 > m15Ema50 && m15Close > m15Ema50) {
+        trendScore += 6;
+      } else if (m15MediumTurnAligned) {
+        trendScore += 9;
+        reasons.push('Trend M15 berbalik naik melewati EMA 20 M15');
+      } else if (m15FastTurnAligned) {
+        trendScore += 6;
+        reasons.push('Momentum M15 awal mengarah naik di atas EMA 9 M15');
+      }
+    } else {
+      if (m15Close < m15Ema20 && m15Ema20 < m15Ema50) {
+        trendScore += 12;
+        reasons.push('Trend M15 (EMA 20 < 50) mendukung SELL');
+      } else if (m15Ema20 < m15Ema50 && m15Close < m15Ema50) {
+        trendScore += 6;
+      } else if (m15MediumTurnAligned) {
+        trendScore += 9;
+        reasons.push('Trend M15 berbalik turun menembus EMA 20 M15');
+      } else if (m15FastTurnAligned) {
+        trendScore += 6;
+        reasons.push('Momentum M15 awal mengarah turun di bawah EMA 9 M15');
+      }
+    }
+  }
 
   const m5BodyEff = computeCandleBodyEfficiency(m5Last);
   const m5Range = m5Last.high - m5Last.low;
@@ -843,6 +902,22 @@ function evaluateSideCandidate(params: {
     (isBuy
       ? m5Last.close >= m5Ema9 - cfg.reversalMaxCloseFromEma9Atr * params.m5Atr14
       : m5Last.close <= m5Ema9 + cfg.reversalMaxCloseFromEma9Atr * params.m5Atr14);
+  // Trend-continuation triggers (M5 Ribbon Pullback, HTF Channel Bounce, Aligned BoS, Aligned M1 Surge)
+  const vwapTrendAligned =
+    params.vwap === null ||
+    (isBuy ? params.entryPrice >= params.vwap : params.entryPrice <= params.vwap);
+  const vwapOriginOk =
+    params.vwap !== null &&
+    (isBuy
+      ? m5Last.open <= params.vwap + params.m5Atr14 * 0.5
+      : m5Last.open >= params.vwap - params.m5Atr14 * 0.5);
+  const isVwapBreakoutSweep =
+    params.vwap !== null &&
+    vwapTrendAligned &&
+    vwapOriginOk &&
+    m5DirectionalColor &&
+    m5BodyEff >= cfg.strongCandleBodyEfficiency &&
+    !isCounterH1;
   const vwapReversionRoom =
     params.vwap !== null
       ? isBuy
@@ -850,7 +925,8 @@ function evaluateSideCandidate(params: {
         : params.entryPrice - params.vwap
       : 0;
   const vwapReversionRoomOk =
-    params.vwap !== null && vwapReversionRoom >= params.tpUsd * cfg.reversalMinVwapRoomTpRatio;
+    (params.vwap !== null && vwapReversionRoom >= params.tpUsd * cfg.reversalMinVwapRoomTpRatio) ||
+    isVwapBreakoutSweep;
   const minEmaWallClearance = Math.max(
     cfg.reversalMinEmaWallRoomUsd,
     params.tpUsd * cfg.reversalMinEmaWallRoomRatio
@@ -875,8 +951,14 @@ function evaluateSideCandidate(params: {
     !params.isAsianSession ||
     (params.wibHour >= cfg.asianMatureLevelMinHourWib &&
       (isBuy
-        ? params.m5Rsi14 <= cfg.reversalAsianBuyMaxRsi
-        : params.m5Rsi14 >= cfg.reversalAsianSellMinRsi));
+        ? params.m5Rsi14 <= cfg.reversalAsianBuyMaxRsi ||
+          (isVwapBreakoutSweep &&
+            params.prevM5Rsi !== null &&
+            params.prevM5Rsi <= cfg.reversalAsianBuyMaxRsi)
+        : params.m5Rsi14 >= cfg.reversalAsianSellMinRsi ||
+          (isVwapBreakoutSweep &&
+            params.prevM5Rsi !== null &&
+            params.prevM5Rsi >= cfg.reversalAsianSellMinRsi)));
   const notDriftingAgainstM5Close =
     params.m5Atr14 <= 0 ||
     (isBuy
@@ -893,24 +975,21 @@ function evaluateSideCandidate(params: {
     !extremeH1Blocked &&
     asianSweepExhaustionOk &&
     m1NotActivelyAgainst &&
-    (!m15Opposing || notDriftingAgainstM5Close);
+    (!m15Opposing || notDriftingAgainstM5Close || isVwapBreakoutSweep);
+
+  const trendSessionOk =
+    params.isKillzoneSession ||
+    (params.isAsianSession && !isCounterH1 && params.wibHour >= cfg.asianTrendMinHourWib);
 
   const isAlignedTrendSweep =
-    params.isKillzoneSession &&
+    trendSessionOk &&
     sweepAligned &&
     isRejectionPattern &&
     closedPastOrNearEma9 &&
-    m15FullAligned &&
+    m15EffectiveAligned &&
+    vwapTrendAligned &&
     !isCounterH1 &&
     !extremeH1Blocked;
-
-  // Trend-continuation triggers (M5 Ribbon Pullback, HTF Channel Bounce, Aligned BoS, Aligned M1 Surge)
-  const vwapTrendAligned =
-    params.vwap === null ||
-    (isBuy ? params.entryPrice >= params.vwap : params.entryPrice <= params.vwap);
-  const trendSessionOk =
-    params.isKillzoneSession ||
-    (params.isAsianSession && h1Aligned && params.wibHour >= cfg.asianTrendMinHourWib);
 
   const pullbackBounce = detectM5PullbackBounce({
     side,
@@ -922,8 +1001,8 @@ function evaluateSideCandidate(params: {
   });
   const isRibbonPullback =
     trendSessionOk &&
-    m5RibbonAligned &&
-    m15FullAligned &&
+    (m5RibbonAligned || m5FastRibbonAligned || (m5BreakThroughEmaAligned && strongImpulseClose)) &&
+    m15EffectiveAligned &&
     !isCounterH1 &&
     vwapTrendAligned &&
     pullbackBounce;
@@ -940,21 +1019,21 @@ function evaluateSideCandidate(params: {
     patternAligned,
   });
   const isHtfChannelBounce =
-    params.isKillzoneSession &&
-    h1Aligned &&
-    m15EmaSlopeAligned &&
-    insideM15Channel &&
+    trendSessionOk &&
+    (h1Aligned || (!isCounterH1 && m5FastRibbonAligned)) &&
+    (m15EmaSlopeAligned || m15MediumTurnAligned) &&
+    (insideM15Channel || m15MediumTurnAligned) &&
     vwapTrendAligned &&
     htfChannelBounce;
 
   const isAlignedTrendBos =
     trendSessionOk &&
-    m5RibbonAligned &&
-    m15FullAligned &&
-    h1Aligned &&
+    (m5RibbonAligned || m5FastRibbonAligned || (m5BreakThroughEmaAligned && strongImpulseClose)) &&
+    m15EffectiveAligned &&
+    !isCounterH1 &&
     vwapTrendAligned &&
     bosAligned &&
-    Boolean(patternAligned);
+    (Boolean(patternAligned) || strongImpulseClose);
 
   const m1LiveFade =
     params.m1Surge.lastClose !== null &&
@@ -975,10 +1054,10 @@ function evaluateSideCandidate(params: {
   const m1SurgeAligned =
     rawM1SurgeAligned &&
     !m1LiveFade &&
-    params.isKillzoneSession &&
-    h1Aligned &&
-    m15FullAligned &&
-    m5RibbonAligned &&
+    trendSessionOk &&
+    !isCounterH1 &&
+    m15EffectiveAligned &&
+    (m5RibbonAligned || m5FastRibbonAligned) &&
     vwapTrendAligned;
 
   const clearedM5Ema21 =
@@ -987,7 +1066,9 @@ function evaluateSideCandidate(params: {
   if (isSweepReversal) {
     trendScore = Math.max(trendScore, cfg.reversalTrendScore);
     reasons.push(
-      `Setup Sweep Reversal terkonfirmasi (${patternAligned ?? 'Pin/Engulfing'} + sweep ${reversalSweepLevel?.toFixed(params.digits) ?? 'S/R'} menuju VWAP)`
+      isVwapBreakoutSweep
+        ? `Setup Sweep Reversal terkonfirmasi (${patternAligned ?? 'Pin/Engulfing'} + sweep ${reversalSweepLevel?.toFixed(params.digits) ?? 'S/R'} menembus VWAP)`
+        : `Setup Sweep Reversal terkonfirmasi (${patternAligned ?? 'Pin/Engulfing'} + sweep ${reversalSweepLevel?.toFixed(params.digits) ?? 'S/R'} menuju VWAP)`
     );
   } else if (isHtfChannelBounce) {
     trendScore = Math.max(trendScore, cfg.htfBounceTrendScore);
@@ -1113,9 +1194,9 @@ function evaluateSideCandidate(params: {
       blockers.push(
         `Counter-trend terhadap H1 (EMA/struktur H1 berlawanan) — hindari ${side} melawan tren utama`
       );
-    } else if (!m15EmaSlopeAligned || !insideM15Channel) {
+    } else if (!m15EffectiveAligned) {
       blockers.push(
-        `Trend M15 (EMA 20/50) belum selaras untuk setup lanjutan ${side}`
+        `Trend M15 (EMA 9/20/50) belum selaras untuk setup lanjutan ${side}`
       );
     } else if (!vwapTrendAligned) {
       blockers.push(
@@ -1192,7 +1273,9 @@ function evaluateSideCandidate(params: {
   } else if (isSweepReversal) {
     structureAndFlowScore += 8;
     reasons.push(
-      `Ruang mean-reversion menuju Intraday VWAP ${params.vwap.toFixed(params.digits)} ($${vwapReversionRoom.toFixed(2)})`
+      isVwapBreakoutSweep
+        ? `Sweep menembus Intraday VWAP (${params.vwap.toFixed(params.digits)}) searah ${side}`
+        : `Ruang mean-reversion menuju Intraday VWAP ${params.vwap.toFixed(params.digits)} ($${vwapReversionRoom.toFixed(2)})`
     );
   } else if (isBuy) {
     if (params.entryPrice >= params.vwap) {
@@ -1452,7 +1535,12 @@ function evaluateSideCandidate(params: {
       reasons.push(`Volume M5 meningkat ${(m5Last.volume / avgPriorVol).toFixed(2)}x rata-rata`);
     } else if (
       (m5Last.volume === 0 || priorVolumes.length < 3) &&
-      (isHtfChannelBounce || isRibbonPullback || m1SurgeAligned)
+      (isHtfChannelBounce ||
+        isRibbonPullback ||
+        m1SurgeAligned ||
+        isAlignedTrendBos ||
+        isAlignedTrendSweep ||
+        (isSweepReversal && strongImpulseClose))
     ) {
       structureAndFlowScore += 5;
       reasons.push(
@@ -1675,7 +1763,14 @@ export function analyzeScalpingSetup(params: {
   const m5Ema9 = getLatestDefined(calculateEMA(m5Closes, cfg.m5EmaFastPeriod));
   const m5Ema21 = getLatestDefined(calculateEMA(m5Closes, cfg.m5EmaMediumPeriod));
   const m5Ema50 = getLatestDefined(calculateEMA(m5Closes, cfg.m5EmaSlowPeriod));
-  const m15Ema20 = getLatestDefined(calculateEMA(m15Closes, cfg.m15EmaFastPeriod));
+  const m15Ema9Series = calculateEMA(m15Closes, cfg.m15EmaUltraFastPeriod);
+  const m15Ema9 = getLatestDefined(m15Ema9Series);
+  const prevM15Ema9 =
+    m15Ema9Series.length >= 2 ? m15Ema9Series[m15Ema9Series.length - 2] : null;
+  const m15Ema20Series = calculateEMA(m15Closes, cfg.m15EmaFastPeriod);
+  const m15Ema20 = getLatestDefined(m15Ema20Series);
+  const prevM15Ema20 =
+    m15Ema20Series.length >= 2 ? m15Ema20Series[m15Ema20Series.length - 2] : null;
   const m15Ema50 = getLatestDefined(calculateEMA(m15Closes, cfg.m15EmaSlowPeriod));
   const h1Ema20 = getLatestDefined(calculateEMA(h1Closes, cfg.h1EmaFastPeriod));
   const h1Ema50 = getLatestDefined(calculateEMA(h1Closes, cfg.h1EmaSlowPeriod));
@@ -1731,6 +1826,7 @@ export function analyzeScalpingSetup(params: {
   const m5Last = closedM5[closedM5.length - 1] ?? null;
   const m5Prev = closedM5[closedM5.length - 2] ?? null;
   const m15Last = closedM15[closedM15.length - 1] ?? null;
+  const m15Prev = closedM15[closedM15.length - 2] ?? null;
   const currentFormingM1 =
     (input.m1Candles ?? []).find(
       (c) => c.timeMs <= nowMs && c.timeMs + TIMEFRAME_MS.M1 > nowMs
@@ -1750,6 +1846,7 @@ export function analyzeScalpingSetup(params: {
     referencePrice: input.tick.bid,
     atr14: m15Atr14,
     probeCandle: m5Last ?? m15Last,
+    excludeBrokenPivots: true,
   });
   const h4OnlySr = detectH4H1SupportResistance({
     h4Candles: closedH4,
@@ -1757,6 +1854,7 @@ export function analyzeScalpingSetup(params: {
     referencePrice: input.tick.bid,
     atr14: m15Atr14,
     probeCandle: m5Last ?? m15Last,
+    excludeBrokenPivots: true,
   });
 
   const vwapContext = computeIntradayVwapContext({
@@ -2025,8 +2123,13 @@ export function analyzeScalpingSetup(params: {
     m5BearishPattern: m5Conviction.bearishPattern,
     m5Trend,
     m15Trend,
+    m15Last,
+    m15Prev,
     m15Close: m15LastClose,
+    m15Ema9,
+    prevM15Ema9,
     m15Ema20,
+    prevM15Ema20,
     m15Ema50,
     m15Rsi14,
     m15Atr14,
@@ -2097,8 +2200,13 @@ export function analyzeScalpingSetup(params: {
     m5BearishPattern: m5Conviction.bearishPattern,
     m5Trend,
     m15Trend,
+    m15Last,
+    m15Prev,
     m15Close: m15LastClose,
+    m15Ema9,
+    prevM15Ema9,
     m15Ema20,
+    prevM15Ema20,
     m15Ema50,
     m15Rsi14,
     m15Atr14,

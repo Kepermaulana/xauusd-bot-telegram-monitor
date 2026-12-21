@@ -79,6 +79,49 @@ describe('Stage 1 — Technical Analyzer & S/R Detector', () => {
     expect(sr.resistances.length).toBeGreaterThan(0);
   });
 
+  it('excludes already-broken historical pivots when excludeBrokenPivots is enabled', () => {
+    const base = 1_760_000_000_000;
+    const h1: Candle[] = Array.from({ length: 20 }, (_, i) => ({
+      timeMs: base + i * TIMEFRAME_MS.H1,
+      open: 3672,
+      high: 3676,
+      low: 3670,
+      close: 3673,
+      volume: 100,
+    }));
+    // Stale support pivot at 3662 (index 4), subsequently sliced down to 3628 at index 10
+    h1[2] = { ...h1[2], low: 3666 };
+    h1[3] = { ...h1[3], low: 3665 };
+    h1[4] = { ...h1[4], low: 3662, close: 3665 };
+    h1[5] = { ...h1[5], low: 3666 };
+    h1[6] = { ...h1[6], low: 3667 };
+    h1[9] = { ...h1[9], low: 3640, close: 3638 };
+    h1[10] = { ...h1[10], open: 3638, high: 3642, low: 3628, close: 3632 };
+    h1[11] = { ...h1[11], open: 3632, high: 3655, low: 3631, close: 3652 };
+    // Bounce back to 3672 while 3628 remains the only intact unbroken swing low
+    for (let i = 12; i < 20; i++) {
+      h1[i] = { ...h1[i], open: 3668, high: 3675, low: 3666, close: 3672 };
+    }
+
+    const legacy = detectH4H1SupportResistance({
+      h4Candles: [],
+      h1Candles: h1,
+      referencePrice: 3670,
+      atr14: 4.0,
+    });
+    expect(legacy.supports).toContain(3662);
+
+    const unbroken = detectH4H1SupportResistance({
+      h4Candles: [],
+      h1Candles: h1,
+      referencePrice: 3670,
+      atr14: 4.0,
+      excludeBrokenPivots: true,
+    });
+    expect(unbroken.supports).not.toContain(3662);
+    expect(unbroken.nearestSupport).toBe(3628);
+  });
+
   it('detects Bullish Engulfing and Shooting Star candlestick patterns', () => {
     const prevBear: Candle = { timeMs: 1, open: 2652, high: 2653, low: 2649, close: 2650, volume: 100 };
     const currBullEngulf: Candle = { timeMs: 2, open: 2649.5, high: 2654, low: 2649, close: 2653.5, volume: 200 };

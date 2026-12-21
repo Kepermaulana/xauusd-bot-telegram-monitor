@@ -2655,4 +2655,211 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
 
     store.close();
   });
+
+  it('captures 2026-12-21 08:05–08:45 WIB morning Asian breakdown SELL despite lagging M15 EMA20/50, VWAP cross, and stale broken H1 pivots', async () => {
+    const store = new SqliteStateStore(':memory:');
+    const macroStore = new MacroContextStore(undefined, store);
+    macroStore.setFedStance('NEUTRAL');
+    macroStore.setSafeHavenRisk('NORMAL');
+
+    // Scenario A: 2026-12-21 08:05:02 WIB = 01:05:02 UTC (ASIAN_RANGE)
+    // Bearish Engulfing sweeps Asian High 3688.04 (3689.70) & slams through Intraday VWAP (~3681.5) to close at 3678.48
+    const now0805Ms = Date.parse('2026-12-21T01:05:02Z');
+    const h4 = makeRealisticBars({
+      count: 60,
+      startPrice: 3710,
+      stepPerBar: -0.7,
+      amplitude: 4.5,
+      tfMs: TIMEFRAME_MS.H4,
+      nowMs: now0805Ms,
+      wickSize: 2.0,
+    });
+    const h1 = makeRealisticBars({
+      count: 80,
+      startPrice: 3685,
+      stepPerBar: -0.1,
+      amplitude: 4.0,
+      tfMs: TIMEFRAME_MS.H1,
+      nowMs: now0805Ms,
+      wickSize: 2.0,
+    });
+    for (let i = 55; i < 71; i++) {
+      h1[i] = { ...h1[i], open: 3676, high: 3681, low: 3672, close: 3677, volume: 0 };
+    }
+    // Stale historical H1 low at 3675.59 & 3670.57 already sliced through by Friday crash to 3628.07
+    h1[71] = { ...h1[71], open: 3679, high: 3681, low: 3675.59, close: 3678, volume: 0 };
+    h1[72] = { ...h1[72], open: 3678, high: 3682, low: 3676.2, close: 3677, volume: 0 };
+    h1[73] = { ...h1[73], open: 3677, high: 3678, low: 3670.57, close: 3674, volume: 0 };
+    h1[74] = { ...h1[74], open: 3674, high: 3675, low: 3628.07, close: 3638.29, volume: 0 };
+    h1[75] = { ...h1[75], open: 3638.31, high: 3655, low: 3635.88, close: 3651.16, volume: 0 };
+    h1[76] = { ...h1[76], open: 3651.2, high: 3662, low: 3648, close: 3655, volume: 0 };
+    h1[77] = { ...h1[77], open: 3655, high: 3660, low: 3650, close: 3654, volume: 0 };
+    h1[78] = { ...h1[78], open: 3674.27, high: 3688.04, low: 3667.26, close: 3685.81, volume: 0 };
+    h1[79] = { ...h1[79], open: 3685.81, high: 3689.7, low: 3677.15, close: 3678.48, volume: 0 };
+
+    const m15 = makeRealisticBars({
+      count: 60,
+      startPrice: 3652,
+      stepPerBar: 0.05,
+      amplitude: 1.4,
+      tfMs: TIMEFRAME_MS.M15,
+      nowMs: now0805Ms,
+      wickSize: 0.8,
+    });
+    // Pre-open Friday bars (prior trading day, before Monday 07:00 WIB open) keep M15 EMA20 ~3662
+    for (let i = 0; i < 55; i++) {
+      m15[i] = {
+        ...m15[i],
+        timeMs: m15[i].timeMs - 48 * 60 * 60 * 1000,
+        open: 3653,
+        high: 3657,
+        low: 3649,
+        close: 3654,
+        volume: 0,
+      };
+    }
+    // Morning Asian open (07:00..08:00 WIB) creates VWAP ~3680.9 & Asian High 3688.04
+    m15[55] = { ...m15[55], open: 3674.27, high: 3674.9, low: 3667.26, close: 3673.84, volume: 0 };
+    m15[56] = { ...m15[56], open: 3673.89, high: 3686.83, low: 3671.8, close: 3685.99, volume: 0 };
+    m15[57] = { ...m15[57], open: 3685.97, high: 3688.04, low: 3683.23, close: 3685.37, volume: 0 };
+    m15[58] = { ...m15[58], open: 3685.51, high: 3686.81, low: 3680.9, close: 3685.81, volume: 0 };
+    m15[59] = { ...m15[59], open: 3685.81, high: 3689.7, low: 3677.15, close: 3678.48, volume: 0 };
+
+    const m5 = makeRealisticBars({
+      count: 80,
+      startPrice: 3654,
+      stepPerBar: 0.15,
+      amplitude: 1.0,
+      tfMs: TIMEFRAME_MS.M5,
+      nowMs: now0805Ms,
+      wickSize: 0.7,
+    });
+    for (let i = 0; i < 66; i++) {
+      m5[i] = { ...m5[i], open: 3653, high: 3656, low: 3650, close: 3654, volume: 0 };
+    }
+    for (let i = 66; i < 73; i++) {
+      const baseP = 3671 + (i - 66) * 2.1;
+      m5[i] = { ...m5[i], open: baseP, high: baseP + 2.2, low: baseP - 0.5, close: baseP + 1.9, volume: 0 };
+    }
+    m5[73] = { ...m5[73], open: 3685.97, high: 3686.04, low: 3683.23, close: 3684.64, volume: 0 };
+    m5[74] = { ...m5[74], open: 3684.64, high: 3688.04, low: 3683.68, close: 3688.04, volume: 0 };
+    m5[75] = { ...m5[75], open: 3687.85, high: 3688.04, low: 3684.82, close: 3685.37, volume: 0 };
+    m5[76] = { ...m5[76], open: 3685.51, high: 3686.81, low: 3683.09, close: 3685.88, volume: 0 };
+    m5[77] = { ...m5[77], open: 3683.14, high: 3685.81, low: 3680.9, close: 3685.81, volume: 0 };
+    // 08:00..08:05 closed bar sweeps 3688.04 -> 3689.70 and reverses cleanly through VWAP to 3678.48
+    m5[78] = { ...m5[78], open: 3685.81, high: 3689.7, low: 3677.15, close: 3678.48, volume: 0 };
+    m5[79] = { ...m5[79], open: 3678.5, high: 3679.0, low: 3678.1, close: 3678.48, volume: 0 };
+
+    const m1 = makeRealisticBars({
+      count: 40,
+      startPrice: 3686,
+      stepPerBar: -0.2,
+      amplitude: 0.3,
+      tfMs: TIMEFRAME_MS.M1,
+      nowMs: now0805Ms,
+      wickSize: 0.2,
+    });
+    m1[37] = { ...m1[37], open: 3682.48, high: 3682.59, low: 3678.3, close: 3678.75, volume: 0 };
+    m1[38] = { ...m1[38], open: 3678.73, high: 3680.54, low: 3677.15, close: 3678.48, volume: 0 };
+    m1[39] = { ...m1[39], open: 3678.5, high: 3678.7, low: 3678.3, close: 3678.48, volume: 0 };
+
+    const d1 = makeRealisticBars({
+      count: 20,
+      startPrice: 3710,
+      stepPerBar: -1.5,
+      amplitude: 4.0,
+      tfMs: TIMEFRAME_MS.D1,
+      nowMs: now0805Ms,
+      wickSize: 4.0,
+    });
+    d1[18] = { ...d1[18], open: 3690.5, high: 3712.44, low: 3628.07, close: 3651.16, volume: 0 };
+
+    const validator0805 = new ScalpingValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      cooldownMinutes: 10,
+    });
+
+    const res0805 = await validator0805.evaluateForAutoSignal({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3678.48, ask: 3679.21, spreadPoints: 73, timestampMs: now0805Ms },
+      m1Candles: m1,
+      m5Candles: m5,
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: h4,
+      d1Candles: d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs: now0805Ms,
+    });
+
+    expect(res0805.validation.decision).toBe('SELL');
+    expect(res0805.validation.decisionLabel).toBe('SCALPING SELL');
+    expect(res0805.emittedSignal).not.toBeNull();
+    expect(res0805.validation.reasons.some((r) => r.includes('menembus VWAP'))).toBe(true);
+
+    // Scenario B: 2026-12-21 08:45:02 WIB = 01:45:02 UTC (ASIAN_RANGE)
+    // Bearish Marubozu pullback rejection at 3670.33 while M15 EMA20 is still > EMA50 (lagging),
+    // but M15 close turned below sloping M15 EMA9 and stale broken H1 pivots (3670.57/3661.15) are ignored
+    const now0845Ms = Date.parse('2026-12-21T01:45:02Z');
+    const m150845 = m15.slice(0, 59).concat([
+      { timeMs: m15[59].timeMs, open: 3685.81, high: 3689.7, low: 3672.22, close: 3672.4, volume: 0 },
+      { timeMs: m15[59].timeMs + TIMEFRAME_MS.M15, open: 3672.5, high: 3674.09, low: 3668.39, close: 3671.09, volume: 0 },
+      { timeMs: m15[59].timeMs + 2 * TIMEFRAME_MS.M15, open: 3671.18, high: 3677.82, low: 3669.68, close: 3670.33, volume: 0 },
+      { timeMs: m15[59].timeMs + 3 * TIMEFRAME_MS.M15, open: 3670.33, high: 3670.8, low: 3670.0, close: 3670.33, volume: 0 },
+    ]);
+    const m50845 = m5.slice(0, 79).concat([
+      { timeMs: m5[78].timeMs + TIMEFRAME_MS.M5, open: 3678.5, high: 3679.91, low: 3673.62, close: 3675.99, volume: 0 },
+      { timeMs: m5[78].timeMs + 2 * TIMEFRAME_MS.M5, open: 3676.22, high: 3676.69, low: 3672.22, close: 3672.4, volume: 0 },
+      { timeMs: m5[78].timeMs + 3 * TIMEFRAME_MS.M5, open: 3672.5, high: 3674.09, low: 3669.81, close: 3670.45, volume: 0 },
+      { timeMs: m5[78].timeMs + 4 * TIMEFRAME_MS.M5, open: 3670.59, high: 3672.8, low: 3670.01, close: 3672.47, volume: 0 },
+      { timeMs: m5[78].timeMs + 5 * TIMEFRAME_MS.M5, open: 3672.36, high: 3672.47, low: 3668.39, close: 3671.09, volume: 0 },
+      { timeMs: m5[78].timeMs + 6 * TIMEFRAME_MS.M5, open: 3671.18, high: 3677.82, low: 3670.85, close: 3675.76, volume: 0 },
+      { timeMs: m5[78].timeMs + 7 * TIMEFRAME_MS.M5, open: 3675.72, high: 3677.73, low: 3674.95, close: 3675.93, volume: 0 },
+      { timeMs: m5[78].timeMs + 8 * TIMEFRAME_MS.M5, open: 3675.51, high: 3675.79, low: 3669.68, close: 3670.33, volume: 0 },
+      { timeMs: m5[78].timeMs + 9 * TIMEFRAME_MS.M5, open: 3670.33, high: 3670.6, low: 3670.0, close: 3670.33, volume: 0 },
+    ]);
+    const m10845 = m1.map((c) => ({ ...c, timeMs: c.timeMs + 40 * TIMEFRAME_MS.M1 }));
+    m10845[37] = { ...m10845[37], open: 3674.8, high: 3675.0, low: 3671.8, close: 3672.0, volume: 0 };
+    m10845[38] = { ...m10845[38], open: 3672.0, high: 3672.2, low: 3669.7, close: 3670.33, volume: 0 };
+    m10845[39] = { ...m10845[39], open: 3670.33, high: 3670.5, low: 3670.1, close: 3670.33, volume: 0 };
+
+    const validator0845 = new ScalpingValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      stateStore: store,
+      cooldownMinutes: 10,
+    });
+    const res0845 = await validator0845.evaluateForAutoSignal({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3670.33, ask: 3671.06, spreadPoints: 73, timestampMs: now0845Ms },
+      m1Candles: m10845,
+      m5Candles: m50845,
+      m15Candles: m150845,
+      h1Candles: h1,
+      h4Candles: h4,
+      d1Candles: d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 10,
+      slUsd: 10,
+      nowMs: now0845Ms,
+    });
+
+    expect(res0845.validation.decision).toBe('SELL');
+    expect(res0845.validation.decisionLabel).toBe('SCALPING SELL');
+    expect(res0845.emittedSignal).not.toBeNull();
+    expect(res0845.validation.metrics.nearestSupport).toBe(3628.07);
+
+    store.close();
+  });
 });
