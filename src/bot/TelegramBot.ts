@@ -19,6 +19,12 @@ import {
   SessionReminderTracker,
   SessionReminderTrigger,
 } from '../engine/sessionReminder.js';
+import {
+  getCurrentWibMonthKey,
+  parseReportMonthArg,
+  ScalpBreakEvenAlert,
+  SignalReportService,
+} from '../engine/signalReport.js';
 import { StrategyMode, StrategyModeStore } from '../engine/strategyModeStore.js';
 import { ScalpingConfigStore } from '../engine/scalpingConfigStore.js';
 import {
@@ -58,10 +64,12 @@ import {
   formatLiveMonitorMessage,
   formatMacroMessage,
   formatModeMessage,
+  formatMonthlySignalReportMessage,
   formatNewsMessage,
   formatPreNewsBreakEvenReminderMessage,
   formatPriceMessage,
   formatRiskMessage,
+  formatScalpBreakEvenReminderMessage,
   formatScalpingAnalysisMessage,
   formatScalpingConfigMessage,
   formatScalpingSignalNotification,
@@ -79,6 +87,7 @@ import {
   buildModeSelectKeyboard,
   buildModeToggleKeyboard,
   buildPriceKeyboard,
+  buildReportKeyboard,
   buildScalpingKeyboard,
   buildScalpingSignalKeyboard,
   buildSessionReminderKeyboard,
@@ -114,6 +123,7 @@ export const TELEGRAM_BOT_COMMANDS: readonly BotCommand[] = [
   { command: 'start', description: 'Menu interaktif & pintasan MT5 Web' },
   { command: 'analisa', description: 'Analisa 2-Tier + Rapor 4 Syarat & Skor' },
   { command: 'scalp', description: 'Analisa, Scalping & Mode (strict|balanced|auto)' },
+  { command: 'report', description: 'Laporan bulanan sinyal TP/SL & detail entry' },
   { command: 'forensic', description: 'Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)' },
   { command: 'mode', description: 'Mode strategi: strict | balanced | auto' },
   { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
@@ -168,6 +178,7 @@ export class TelegramTradingBot {
   private readonly scalpingConfigStore: ScalpingConfigStore;
   private readonly scalpingValidator: ScalpingValidator;
   private readonly sessionReminderTracker: SessionReminderTracker;
+  private readonly signalReportService?: SignalReportService;
   private readonly stateStore?: SqliteStateStore;
   private readonly rateLimiter: TelegramRateLimiter;
   private readonly taskQueue: BoundedTaskQueue;
@@ -218,6 +229,7 @@ export class TelegramTradingBot {
     scalpingConfigStore?: ScalpingConfigStore;
     scalpingValidator?: ScalpingValidator;
     sessionReminderTracker?: SessionReminderTracker;
+    signalReportService?: SignalReportService;
     stateStore?: SqliteStateStore;
     taskQueue?: BoundedTaskQueue;
   }) {
@@ -259,6 +271,14 @@ export class TelegramTradingBot {
       });
     this.sessionReminderTracker =
       params.sessionReminderTracker ?? new SessionReminderTracker(params.stateStore);
+    this.signalReportService =
+      params.signalReportService ??
+      (params.stateStore
+        ? new SignalReportService({
+            stateStore: params.stateStore,
+            provider: params.provider,
+          })
+        : undefined);
     this.taskQueue =
       params.taskQueue ??
       new BoundedTaskQueue({ concurrency: 2, maxQueueSize: 20, defaultTimeoutMs: 20_000 });
@@ -734,6 +754,14 @@ export class TelegramTradingBot {
     });
   }
 
+  public async sendScalpBreakEvenReminder(alert: ScalpBreakEvenAlert): Promise<void> {
+    const htmlText = formatScalpBreakEvenReminderMessage(alert);
+    await this.bot.api.sendMessage(this.config.allowedTelegramChatId, htmlText, {
+      parse_mode: 'HTML',
+      reply_markup: buildScalpingSignalKeyboard(this.config.mt5WebTerminalUrl),
+    });
+  }
+
   public async sendPreNewsBreakEvenReminder(params: {
     eventTitle: string;
     eventTimeUtcMs: number;
@@ -965,6 +993,11 @@ export class TelegramTradingBot {
       await this.handleScalpCommand(ctx, (ctx.match ?? '').trim().toLowerCase());
     });
 
+    this.bot.command(['report', 'laporan'], async (ctx) => {
+      const arg = (ctx.match ?? '').trim();
+      await this.runQueuedJob(ctx, 'report', () => this.handleReport(ctx, arg));
+    });
+
     this.bot.command('forensic', async (ctx) => {
       const arg = (ctx.match ?? '').trim();
       await this.runQueuedJob(ctx, 'forensic', () => this.handleForensic(ctx, arg));
@@ -1132,6 +1165,39 @@ export class TelegramTradingBot {
           ),
         }
       );
+    });
+
+    this.bot.callbackQuery('cb:report', async (ctx) => {
+      await ctx.answerCallbackQuery({ text: 'Memuat laporan bulanan...' });
+      await this.runQueuedJob(ctx, 'cb:report', () => this.handleReport(ctx, ''));
+    });
+
+    this.bot.callbackQuery(/^cb:report:m:(\d{4}-\d{2})$/, async (ctx) => {
+      const monthKey = ctx.match[1];
+      await ctx.answerCallbackQuery({ text: `Memuat laporan ${monthKey}...` });
+      await this.runQueuedJob(ctx, 'cb:report:m', () =>
+        this.renderReport(ctx, { monthKey, page: 1, editInPlace: true })
+      );
+    });
+
+    this.bot.callbackQuery(/^cb:report:p:(\d{4}-\d{2}):(\d+)$/, async (ctx) => {
+      const monthKey = ctx.match[1];
+      const page = Number(ctx.match[2]);
+      await ctx.answerCallbackQuery();
+      await this.renderReport(ctx, { monthKey, page, editInPlace: true });
+    });
+
+    this.bot.callbackQuery(/^cb:report:r:(\d{4}-\d{2}):(\d+)$/, async (ctx) => {
+      const monthKey = ctx.match[1];
+      const page = Number(ctx.match[2]);
+      await ctx.answerCallbackQuery({ text: 'Menyinkronkan TP/SL dari candle...' });
+      await this.runQueuedJob(ctx, 'cb:report:r', () =>
+        this.renderReport(ctx, { monthKey, page, forceSync: true, editInPlace: true })
+      );
+    });
+
+    this.bot.callbackQuery('cb:report:noop', async (ctx) => {
+      await ctx.answerCallbackQuery();
     });
 
     this.bot.callbackQuery('cb:mode:toggle', async (ctx) => {
@@ -1809,6 +1875,73 @@ export class TelegramTradingBot {
     } catch (error) {
       logger.error('Gagal menjalankan /scalp', { error: getErrorMessage(error) });
       await ctx.reply(`⚠️ Gagal menjalankan analisa scalping: ${getErrorMessage(error)}`);
+    }
+  }
+
+  private async handleReport(ctx: Context, rawArg: string): Promise<void> {
+    const parsedMonth = parseReportMonthArg(rawArg, Date.now());
+    if (!parsedMonth) {
+      await ctx.reply(
+        'Format bulan tidak valid. Contoh:\n• <code>/report</code> (bulan ini)\n• <code>/report desember</code>\n• <code>/report november</code>\n• <code>/report oktober</code>\n• <code>/report 2026-12</code>',
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+    await this.renderReport(ctx, { monthKey: parsedMonth, page: 1, editInPlace: false });
+  }
+
+  private async renderReport(
+    ctx: Context,
+    opts: { monthKey?: string; page: number; forceSync?: boolean; editInPlace: boolean }
+  ): Promise<void> {
+    if (!this.signalReportService) {
+      await ctx.reply('⚠️ Layanan laporan sinyal belum aktif pada instance ini.');
+      return;
+    }
+    try {
+      await this.signalReportService
+        .syncOpenOutcomesFromProvider({ force: opts.forceSync })
+        .catch((err: unknown) => {
+          logger.warn('Sinkronisasi hasil TP/SL report gagal (memakai data lokal)', {
+            error: getErrorMessage(err),
+          });
+        });
+
+      const monthKey = opts.monthKey ?? getCurrentWibMonthKey();
+      const report = this.signalReportService.buildMonthlyReport({
+        monthKey,
+        page: opts.page,
+      });
+      const text = formatMonthlySignalReportMessage(report);
+      const replyMarkup = buildReportKeyboard({
+        monthKey: report.monthKey,
+        page: report.page,
+        totalPages: report.totalPages,
+        monthOptions: report.monthOptions,
+      });
+
+      if (opts.editInPlace && ctx.callbackQuery?.message) {
+        try {
+          await ctx.editMessageText(text, {
+            parse_mode: 'HTML',
+            reply_markup: replyMarkup,
+          });
+          return;
+        } catch (err) {
+          const msg = getErrorMessage(err).toLowerCase();
+          if (msg.includes('message is not modified')) {
+            return;
+          }
+        }
+      }
+
+      await ctx.reply(text, {
+        parse_mode: 'HTML',
+        reply_markup: replyMarkup,
+      });
+    } catch (error) {
+      logger.error('Gagal menampilkan /report', { error: getErrorMessage(error) });
+      await ctx.reply(`⚠️ Gagal memuat laporan sinyal: ${getErrorMessage(error)}`);
     }
   }
 

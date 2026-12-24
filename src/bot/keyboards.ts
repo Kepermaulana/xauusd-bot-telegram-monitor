@@ -1,4 +1,5 @@
 import { InlineKeyboard } from 'grammy';
+import type { ReportMonthOption } from '../engine/signalReport.js';
 import { StrategyMode } from '../engine/strategyModeStore.js';
 
 export function buildWebTerminalKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
@@ -41,6 +42,7 @@ export function buildMainKeyboard(
     .text('📈 Chart H1', 'cb:chart:H1')
     .text('🔔 Daftar Alert', 'cb:alerts')
     .row()
+    .text('📑 Report', 'cb:report')
     .text('🧮 Hitung Lot', 'cb:risk_help')
     .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
 }
@@ -135,4 +137,39 @@ export function buildScalpingSignalKeyboard(mt5WebTerminalUrl: string): InlineKe
     .text('⚡ Cek Scalping', 'cb:scalp')
     .row()
     .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
+}
+
+export function buildReportKeyboard(params: {
+  monthKey: string;
+  page: number;
+  totalPages: number;
+  monthOptions: ReportMonthOption[];
+}): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  // Show up to 6 most recent month options, 3 per row
+  const visibleMonths = params.monthOptions.slice(-6);
+  visibleMonths.forEach((opt, idx) => {
+    const label = opt.key === params.monthKey ? `• ${opt.shortLabel} •` : opt.shortLabel;
+    kb.text(label, `cb:report:m:${opt.key}`);
+    if ((idx + 1) % 3 === 0 && idx + 1 < visibleMonths.length) {
+      kb.row();
+    }
+  });
+  kb.row();
+
+  if (params.totalPages > 1) {
+    if (params.page > 1) {
+      kb.text('⬅️ Prev', `cb:report:p:${params.monthKey}:${params.page - 1}`);
+    }
+    kb.text(`Hal ${params.page}/${params.totalPages}`, 'cb:report:noop');
+    if (params.page < params.totalPages) {
+      kb.text('Next ➡️', `cb:report:p:${params.monthKey}:${params.page + 1}`);
+    }
+    kb.row();
+  }
+
+  kb.text('🔄 Refresh', `cb:report:r:${params.monthKey}:${params.page}`)
+    .text('⚡ Scalping', 'cb:scalp')
+    .text('📊 Analisa', 'cb:analisa');
+  return kb;
 }

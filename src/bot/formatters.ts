@@ -1,5 +1,10 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { PriceAlert, TriggeredAlert } from '../engine/AlertManager.js';
+import {
+  calculateSignalPnlUsd,
+  type MonthlySignalReport,
+  type ScalpBreakEvenAlert,
+} from '../engine/signalReport.js';
 import type { AutoModeStatus, DecisionValidationResult } from '../engine/decisionValidator.js';
 import {
   CalendarCheckResult,
@@ -37,6 +42,7 @@ import type { PreNewsSignalRecord } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp, getWibDateParts } from '../utils/time.js';
 import {
   formatDualWibMt5Clock,
+  formatDualWibMt5Timestamp,
   getMt5ServerClockParts,
 } from '../utils/timeNormalizer.js';
 
@@ -1377,6 +1383,21 @@ export function formatScalpingAnalysisMessage(
   ].join('\n');
 }
 
+export function formatScalpBreakEvenReminderMessage(alert: ScalpBreakEvenAlert): string {
+  const quoteLabel = alert.side === 'BUY' ? 'Bid' : 'Ask';
+  return [
+    `🛡️ <b>PENGINGAT BREAK-EVEN (SL+) — SCALPING ${alert.side}</b>`,
+    `<code>[BREAK-EVEN ADVISORY • READ-ONLY • ${escapeHtml(alert.symbol)}]</code>`,
+    '',
+    `• Harga Saat Ini (${quoteLabel}): <b>${alert.currentPrice.toFixed(2)}</b> (<b>${alert.progressPercent.toFixed(0)}%</b> menuju TP)`,
+    `• Floating Profit (0.01 lot): <b>+$${alert.floatingProfitUsd.toFixed(2)}</b>`,
+    `• Entry: <code>${alert.entryPrice.toFixed(2)}</code> | TP: <code>${alert.takeProfit1.toFixed(2)}</code> | SL Awal: <code>${alert.stopLoss.toFixed(2)}</code>`,
+    '',
+    `💡 <b>Tindakan Manual:</b> Pertimbangkan geser SL ke harga entry (<code>${alert.entryPrice.toFixed(2)}</code> / sedikit plus untuk menutup spread) agar posisi aman jika harga berbalik arah.`,
+    `🕒 ${escapeHtml(formatDualWibMt5Timestamp(alert.triggeredAtMs))}`,
+  ].join('\n');
+}
+
 export function formatScalpingConfigMessage(params: {
   enabled: boolean;
   tpUsd: number;
@@ -1395,6 +1416,8 @@ export function formatScalpingConfigMessage(params: {
     `• Take Profit (TP): <b>$${params.tpUsd.toFixed(2)}</b> pergerakan harga`,
     `• Stop Loss (SL): <b>$${params.slUsd.toFixed(2)}</b> pergerakan harga`,
     `• Risk / Reward: <b>1 : ${rrr.toFixed(1)}</b>`,
+    `• Proteksi: Anti-Stacking (maks ${STRATEGY_CONFIG.scalping.antiStackingMaxOpenPerSide} OPEN/arah) | Cooldown pasca-SL <b>${STRATEGY_CONFIG.scalping.slCooldownMinutes}m</b> | Skor min <b>${STRATEGY_CONFIG.scalping.minConfidenceScore}/${STRATEGY_CONFIG.scalping.asianMinConfidenceScore}</b>`,
+    `• Pengingat Break-Even (SL+): otomatis saat profit <b>${Math.round(STRATEGY_CONFIG.scalping.breakEvenTriggerRatio * 100)}%</b> menuju TP`,
     '',
     '<b>Perintah Cepat:</b>',
     '• <code>/scalp</code> — Analisa peluang scalping saat ini',
@@ -1404,5 +1427,107 @@ export function formatScalpingConfigMessage(params: {
     '• <code>/scalp test [buy|sell]</code> — Kirim simulasi sinyal scalping',
     '',
     `🕒 Diperbarui: ${escapeHtml(params.updatedAtWib)}`,
+  ].join('\n');
+}
+
+export function formatMonthlySignalReportMessage(report: MonthlySignalReport): string {
+  const s = report.summary;
+  const p = report.pageSummary;
+  const fmtSignedUsd = (val: number): string =>
+    val >= 0 ? `+$${val.toFixed(2)}` : `-$${Math.abs(val).toFixed(2)}`;
+  const winRateStr = s.winRatePercent !== null ? `${s.winRatePercent.toFixed(1)}%` : 'N/A';
+  const lotRef = `${report.referenceLot.toFixed(2)} lot, ${report.referenceContractSize} oz`;
+  const earliestLine =
+    report.earliestRecordMs !== null
+      ? `<i>Riwayat tercatat mulai ${escapeHtml(formatWibTimestamp(report.earliestRecordMs))}.</i>`
+      : '<i>Belum ada riwayat sinyal tercatat.</i>';
+
+  const headerLines = [
+    `<b>📑 LAPORAN SINYAL — ${escapeHtml(report.monthLabel.toUpperCase())}</b>`,
+    `<code>[READ-ONLY REPORT • HAL ${report.page}/${report.totalPages}]</code>`,
+    '',
+    `<b>📊 Total 1 Bulan (${escapeHtml(report.monthLabel)}):</b>`,
+    `• Notifikasi: <b>${s.total}</b> (Scalp: <b>${s.scalpingCount}</b> | 3-Tahap: <b>${s.threeStageCount}</b>)`,
+    `• ✅ TP: <b>${s.tpHitCount}</b> | ❌ SL: <b>${s.slHitCount}</b> | Win Rate: <b>${winRateStr}</b>`,
+    `• 💰 Total Untung TP: <b>+$${s.totalProfitUsd.toFixed(2)}</b> | 💸 Total Rugi SL: <b>-$${s.totalLossUsd.toFixed(2)}</b>`,
+    `• 🧮 <b>Net P&amp;L Bulan Ini: ${fmtSignedUsd(s.netPnlUsd)}</b> <i>(${lotRef})</i>`,
+    `• ⏳ Open/Aktif: <b>${s.openCount}</b>${s.ambiguousCount > 0 ? ` | ⚠️ Ambigu: <b>${s.ambiguousCount}</b>` : ''}${s.noDataCount > 0 ? ` | ❔ No Data: <b>${s.noDataCount}</b>` : ''}`,
+  ];
+
+  if (report.records.length === 0) {
+    return [
+      ...headerLines,
+      '',
+      `ℹ️ Tidak ada notifikasi sinyal yang dikirim pada bulan <b>${escapeHtml(report.monthLabel)}</b>.`,
+      earliestLine,
+      '',
+      '💡 <i>Pilih bulan lain lewat tombol di bawah atau kirim <code>/report desember</code> / <code>/report 2026-12</code>.</i>',
+    ].join('\n');
+  }
+
+  const pageLines = [
+    `<b>📄 Rekap Halaman ${report.page}/${report.totalPages} (${report.records.length} notifikasi):</b>`,
+    `• ✅ TP: <b>${p.tpHitCount}</b> (<b>+$${p.totalProfitUsd.toFixed(2)}</b>) | ❌ SL: <b>${p.slHitCount}</b> (<b>-$${p.totalLossUsd.toFixed(2)}</b>) | Net: <b>${fmtSignedUsd(p.netPnlUsd)}</b>`,
+  ];
+
+  const startIdx = (report.page - 1) * report.pageSize;
+  const itemLines: string[] = [];
+  for (let i = 0; i < report.records.length; i++) {
+    const r = report.records[i];
+    const num = startIdx + i + 1;
+    const pnl = calculateSignalPnlUsd(r);
+    const pnlBadge = pnl !== null ? ` (<b>${fmtSignedUsd(pnl)}</b>)` : '';
+    const statusBadge =
+      r.status === 'TP_HIT'
+        ? '✅ TP HIT'
+        : r.status === 'SL_HIT'
+          ? '❌ SL HIT'
+          : r.status === 'AMBIGUOUS'
+            ? '⚠️ AMBIGU'
+            : r.status === 'NO_DATA'
+              ? '❔ NO DATA'
+              : '⏳ OPEN';
+    const srcLabel = r.source === 'SCALPING' ? 'SCALP' : '3-TAHAP';
+    const bidAskStr =
+      r.bidPrice !== null && r.askPrice !== null
+        ? `Bid <code>${r.bidPrice.toFixed(2)}</code> / Ask <code>${r.askPrice.toFixed(2)}</code>`
+        : r.side === 'BUY'
+          ? `Ask <code>${(r.askPrice ?? r.entryPrice).toFixed(2)}</code> (Bid log lama -)`
+          : `Bid <code>${(r.bidPrice ?? r.entryPrice).toFixed(2)}</code> (Ask log lama -)`;
+
+    const hitLine =
+      r.status === 'TP_HIT' && r.hitPrice !== null && r.hitAtMs !== null
+        ? `  Hit TP: <b>${r.hitPrice.toFixed(2)}</b>${pnlBadge} • ${escapeHtml(formatWibTimestamp(r.hitAtMs))}`
+        : r.status === 'SL_HIT' && r.hitPrice !== null && r.hitAtMs !== null
+          ? `  Hit SL: <b>${r.hitPrice.toFixed(2)}</b>${pnlBadge} • ${escapeHtml(formatWibTimestamp(r.hitAtMs))}`
+          : r.status === 'AMBIGUOUS' && r.hitAtMs !== null
+            ? `  Hit: TP &amp; SL di candle yg sama • ${escapeHtml(formatWibTimestamp(r.hitAtMs))}`
+            : r.status === 'NO_DATA'
+              ? `  Hit: Data candle historis tidak tersedia`
+              : `  Hit: Belum menyentuh TP/SL`;
+    const noteSuffix =
+      r.note && r.status !== 'OPEN' && r.status !== 'NO_DATA'
+        ? ` <i>(${escapeHtml(r.note)})</i>`
+        : '';
+
+    itemLines.push(
+      [
+        `<b>${num}. ${statusBadge}</b> — ${srcLabel} <b>${r.side}</b> (${escapeHtml(r.symbol)})`,
+        `  Muncul: ${escapeHtml(formatWibTimestamp(r.emittedAtMs))}`,
+        `  Entry: ${bidAskStr}`,
+        `  TP <code>${r.takeProfit1.toFixed(2)}</code> | SL <code>${r.stopLoss.toFixed(2)}</code>`,
+        `${hitLine}${noteSuffix}`,
+      ].join('\n')
+    );
+  }
+
+  return [
+    ...headerLines,
+    '',
+    ...pageLines,
+    '',
+    ...itemLines.map((block, idx) => (idx === 0 ? block : `\n${block}`)),
+    '',
+    `<i>Catatan: Win Rate = TP / (TP + SL). Kalkulasi USD memakai acuan ${lotRef} (belum termasuk spread/komisi/swap tambahan).</i>`,
   ].join('\n');
 }

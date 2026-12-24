@@ -2996,6 +2996,54 @@ export class ScalpingValidator {
     };
   }
 
+  private checkPositionGuard(
+    side: SignalSide,
+    nowMs: number
+  ): string | null {
+    if (!this.stateStore) {
+      return null;
+    }
+    const cfg = STRATEGY_CONFIG.scalping;
+    const maxOpen = cfg.antiStackingMaxOpenPerSide;
+    const maxAgeMs = cfg.antiStackingMaxAgeHours * 60 * 60_000;
+    const slCooldownMs = cfg.slCooldownMinutes * 60_000;
+
+    const allScalp = this.stateStore
+      .listAllSignalHistory()
+      .filter((rec) => rec.source === 'SCALPING' && rec.side === side);
+
+    const openSameSide = allScalp.filter(
+      (rec) =>
+        rec.status === 'OPEN' &&
+        nowMs >= rec.emittedAtMs &&
+        nowMs - rec.emittedAtMs <= maxAgeMs
+    );
+    if (openSameSide.length >= maxOpen) {
+      const latestOpen = openSameSide[openSameSide.length - 1];
+      return `Anti-Stacking aktif: masih ada sinyal SCALPING ${side} OPEN @ ${latestOpen.entryPrice.toFixed(2)} (hindari tumpuk posisi searah)`;
+    }
+
+    const recentSl = [...allScalp]
+      .filter(
+        (rec) =>
+          rec.status === 'SL_HIT' &&
+          rec.hitAtMs !== null &&
+          nowMs >= rec.hitAtMs &&
+          nowMs - rec.hitAtMs < slCooldownMs
+      )
+      .sort((a, b) => (b.hitAtMs ?? 0) - (a.hitAtMs ?? 0))[0];
+    if (recentSl && recentSl.hitAtMs !== null) {
+      const remainMin = Math.max(
+        1,
+        Math.ceil((slCooldownMs - (nowMs - recentSl.hitAtMs)) / 60_000)
+      );
+      const slPrice = (recentSl.hitPrice ?? recentSl.stopLoss).toFixed(2);
+      return `Cooldown pasca-SL aktif (${remainMin} menit tersisa setelah SL SCALPING ${side} @ ${slPrice})`;
+    }
+
+    return null;
+  }
+
   public async validate(input: ScalpingInput): Promise<ScalpingValidationResult> {
     const nowMs = input.nowMs ?? input.tick.timestampMs;
     const targets = this.getConfiguredTargets();
@@ -3019,7 +3067,7 @@ export class ScalpingValidator {
         nowMs,
       });
 
-    return analyzeScalpingSetup({
+    const result = analyzeScalpingSetup({
       input: { ...input, tpUsd, slUsd, nowMs },
       calendar,
       fundamental,
@@ -3027,6 +3075,29 @@ export class ScalpingValidator {
       session,
       tickAnalyzer: this.tickAnalyzer,
     });
+
+    if (result.decision === 'BUY' || result.decision === 'SELL') {
+      const guardReason = this.checkPositionGuard(result.decision, nowMs);
+      if (guardReason) {
+        return {
+          ...result,
+          decision: 'WAIT',
+          decisionLabel: 'WAIT & SEE',
+          potentialDirection: 'NEUTRAL',
+          entry: null,
+          takeProfit: null,
+          stopLoss: null,
+          signal: null,
+          protections: {
+            ...result.protections,
+            blockers: [guardReason, ...result.protections.blockers],
+          },
+          reasons: [guardReason, ...result.reasons],
+        };
+      }
+    }
+
+    return result;
   }
 
   public async evaluateForAutoSignal(

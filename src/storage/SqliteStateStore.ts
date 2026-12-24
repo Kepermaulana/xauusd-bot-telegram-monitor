@@ -32,6 +32,64 @@ export interface InsertPreNewsSignalInput {
   remindedAtMs?: number | null;
 }
 
+export type SignalHistorySource = 'SCALPING' | '3_STAGE';
+export type SignalHistoryOrigin = 'LIVE' | 'LOG_BACKFILL';
+export type SignalOutcomeStatus = 'OPEN' | 'TP_HIT' | 'SL_HIT' | 'AMBIGUOUS' | 'NO_DATA';
+
+export interface SignalHistoryRecord {
+  id: string;
+  source: SignalHistorySource;
+  origin: SignalHistoryOrigin;
+  symbol: string;
+  side: SignalSide;
+  entryPrice: number;
+  bidPrice: number | null;
+  askPrice: number | null;
+  spreadPoints: number | null;
+  stopLoss: number;
+  takeProfit1: number;
+  score: number | null;
+  rrr: number | null;
+  timeframe: string | null;
+  emittedAtMs: number;
+  status: SignalOutcomeStatus;
+  hitPrice: number | null;
+  hitAtMs: number | null;
+  lastCheckedAtMs: number | null;
+  note: string | null;
+}
+
+export interface InsertSignalHistoryInput {
+  id: string;
+  source: SignalHistorySource;
+  origin: SignalHistoryOrigin;
+  symbol: string;
+  side: SignalSide;
+  entryPrice: number;
+  bidPrice?: number | null;
+  askPrice?: number | null;
+  spreadPoints?: number | null;
+  stopLoss: number;
+  takeProfit1: number;
+  score?: number | null;
+  rrr?: number | null;
+  timeframe?: string | null;
+  emittedAtMs: number;
+  status?: SignalOutcomeStatus;
+  hitPrice?: number | null;
+  hitAtMs?: number | null;
+  lastCheckedAtMs?: number | null;
+  note?: string | null;
+}
+
+export interface UpdateSignalHistoryOutcomeInput {
+  status: SignalOutcomeStatus;
+  hitPrice: number | null;
+  hitAtMs: number | null;
+  lastCheckedAtMs: number;
+  note?: string | null;
+}
+
 /**
  * Lightweight SQLite persistence layer using Node.js built-in node:sqlite (WAL mode).
  * Zero external dependencies (no Redis/Docker) for 1 GB RAM VPS deployments.
@@ -89,6 +147,35 @@ export class SqliteStateStore {
 
       CREATE INDEX IF NOT EXISTS idx_pre_news_signals_pending
         ON pre_news_signals(reminded_at_ms, event_time_utc_ms);
+
+      CREATE TABLE IF NOT EXISTS signal_history (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL CHECK (source IN ('SCALPING', '3_STAGE')),
+        origin TEXT NOT NULL CHECK (origin IN ('LIVE', 'LOG_BACKFILL')),
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+        entry_price REAL NOT NULL,
+        bid_price REAL,
+        ask_price REAL,
+        spread_points INTEGER,
+        stop_loss REAL NOT NULL,
+        take_profit1 REAL NOT NULL,
+        score INTEGER,
+        rrr REAL,
+        timeframe TEXT,
+        emitted_at_ms INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'TP_HIT', 'SL_HIT', 'AMBIGUOUS', 'NO_DATA')),
+        hit_price REAL,
+        hit_at_ms INTEGER,
+        last_checked_at_ms INTEGER,
+        note TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_signal_history_emitted
+        ON signal_history(emitted_at_ms);
+
+      CREATE INDEX IF NOT EXISTS idx_signal_history_status
+        ON signal_history(status);
     `);
   }
 
@@ -366,6 +453,151 @@ export class SqliteStateStore {
       takeProfit1: Number(row.take_profit1),
       createdAtMs: Number(row.created_at_ms),
       remindedAtMs: row.reminded_at_ms === null ? null : Number(row.reminded_at_ms),
+    };
+  }
+
+  public insertSignalHistory(input: InsertSignalHistoryInput): boolean {
+    const stmt = this.db.prepare(`
+      INSERT OR IGNORE INTO signal_history (
+        id,
+        source,
+        origin,
+        symbol,
+        side,
+        entry_price,
+        bid_price,
+        ask_price,
+        spread_points,
+        stop_loss,
+        take_profit1,
+        score,
+        rrr,
+        timeframe,
+        emitted_at_ms,
+        status,
+        hit_price,
+        hit_at_ms,
+        last_checked_at_ms,
+        note
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      input.id,
+      input.source,
+      input.origin,
+      input.symbol,
+      input.side,
+      input.entryPrice,
+      input.bidPrice ?? null,
+      input.askPrice ?? null,
+      input.spreadPoints ?? null,
+      input.stopLoss,
+      input.takeProfit1,
+      input.score ?? null,
+      input.rrr ?? null,
+      input.timeframe ?? null,
+      input.emittedAtMs,
+      input.status ?? 'OPEN',
+      input.hitPrice ?? null,
+      input.hitAtMs ?? null,
+      input.lastCheckedAtMs ?? null,
+      input.note ?? null
+    );
+    return Number(result.changes) > 0;
+  }
+
+  public listSignalHistoryInRange(startMs: number, endMsExclusive: number): SignalHistoryRecord[] {
+    const stmt = this.db.prepare(`
+      SELECT * FROM signal_history
+      WHERE emitted_at_ms >= ? AND emitted_at_ms < ?
+      ORDER BY emitted_at_ms ASC
+    `);
+    const rows = stmt.all(startMs, endMsExclusive) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapSignalHistoryRow(row));
+  }
+
+  public listAllSignalHistory(): SignalHistoryRecord[] {
+    const stmt = this.db.prepare(`
+      SELECT * FROM signal_history
+      ORDER BY emitted_at_ms ASC
+    `);
+    const rows = stmt.all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapSignalHistoryRow(row));
+  }
+
+  public listUnresolvedSignalHistory(): SignalHistoryRecord[] {
+    const stmt = this.db.prepare(`
+      SELECT * FROM signal_history
+      WHERE status IN ('OPEN', 'NO_DATA')
+      ORDER BY emitted_at_ms ASC
+    `);
+    const rows = stmt.all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapSignalHistoryRow(row));
+  }
+
+  public listOpenSignalHistory(): SignalHistoryRecord[] {
+    const stmt = this.db.prepare(`
+      SELECT * FROM signal_history
+      WHERE status = 'OPEN'
+      ORDER BY emitted_at_ms ASC
+    `);
+    const rows = stmt.all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapSignalHistoryRow(row));
+  }
+
+  public updateSignalHistoryOutcome(
+    id: string,
+    update: UpdateSignalHistoryOutcomeInput
+  ): boolean {
+    const stmt = this.db.prepare(`
+      UPDATE signal_history
+      SET
+        status = ?,
+        hit_price = ?,
+        hit_at_ms = ?,
+        last_checked_at_ms = ?,
+        note = ?
+      WHERE id = ?
+    `);
+    const result = stmt.run(
+      update.status,
+      update.hitPrice,
+      update.hitAtMs,
+      update.lastCheckedAtMs,
+      update.note ?? null,
+      id
+    );
+    return Number(result.changes) > 0;
+  }
+
+  private mapSignalHistoryRow(row: Record<string, unknown>): SignalHistoryRecord {
+    return {
+      id: String(row.id),
+      source: row.source as SignalHistorySource,
+      origin: row.origin as SignalHistoryOrigin,
+      symbol: String(row.symbol),
+      side: row.side as SignalSide,
+      entryPrice: Number(row.entry_price),
+      bidPrice: row.bid_price === null || row.bid_price === undefined ? null : Number(row.bid_price),
+      askPrice: row.ask_price === null || row.ask_price === undefined ? null : Number(row.ask_price),
+      spreadPoints:
+        row.spread_points === null || row.spread_points === undefined
+          ? null
+          : Number(row.spread_points),
+      stopLoss: Number(row.stop_loss),
+      takeProfit1: Number(row.take_profit1),
+      score: row.score === null || row.score === undefined ? null : Number(row.score),
+      rrr: row.rrr === null || row.rrr === undefined ? null : Number(row.rrr),
+      timeframe: row.timeframe === null || row.timeframe === undefined ? null : String(row.timeframe),
+      emittedAtMs: Number(row.emitted_at_ms),
+      status: row.status as SignalOutcomeStatus,
+      hitPrice: row.hit_price === null || row.hit_price === undefined ? null : Number(row.hit_price),
+      hitAtMs: row.hit_at_ms === null || row.hit_at_ms === undefined ? null : Number(row.hit_at_ms),
+      lastCheckedAtMs:
+        row.last_checked_at_ms === null || row.last_checked_at_ms === undefined
+          ? null
+          : Number(row.last_checked_at_ms),
+      note: row.note === null || row.note === undefined ? null : String(row.note),
     };
   }
 }

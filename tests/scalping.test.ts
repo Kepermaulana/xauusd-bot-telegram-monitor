@@ -808,18 +808,21 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
       ALLOWED_TELEGRAM_CHAT_ID: '999',
     });
     expect(envCfg.scalpEnabled).toBe(true);
-    expect(envCfg.scalpTpUsd).toBe(12);
-    expect(envCfg.scalpSlUsd).toBe(12);
+    expect(envCfg.scalpTpUsd).toBe(15);
+    expect(envCfg.scalpSlUsd).toBe(10);
     expect(envCfg.scalpCooldownMinutes).toBe(10);
 
     const defaultStore = new SqliteStateStore(':memory:');
-    const defaultCfgStore = new ScalpingConfigStore({ stateStore: defaultStore });
-    expect(defaultCfgStore.getConfig().tpUsd).toBe(12);
-    expect(defaultCfgStore.getConfig().slUsd).toBe(12);
+    const defaultCfgStore = new ScalpingConfigStore({
+      stateStore: defaultStore,
+      migrateFromDisk: false,
+    });
+    expect(defaultCfgStore.getConfig().tpUsd).toBe(15);
+    expect(defaultCfgStore.getConfig().slUsd).toBe(10);
     defaultCfgStore.updateTargets({ tpUsd: 18, slUsd: 14 });
     const resetDefault = defaultCfgStore.resetToDefaults();
-    expect(resetDefault.tpUsd).toBe(12);
-    expect(resetDefault.slUsd).toBe(12);
+    expect(resetDefault.tpUsd).toBe(15);
+    expect(resetDefault.slUsd).toBe(10);
     defaultStore.close();
   });
 
@@ -927,10 +930,10 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
     expect(sentMessages[sentMessages.length - 1].text).toContain('$12.00');
     expect(sentMessages[sentMessages.length - 1].text).toContain('$8.00');
 
-    // 2. /scalp reset -> back to $12 / $12
+    // 2. /scalp reset -> back to $15 / $10 (RRR 1:1.5)
     await grammy.handleUpdate(makeCmdUpdate(8802, '/scalp reset'));
-    expect(scalpingConfigStore.getConfig().tpUsd).toBe(12);
-    expect(scalpingConfigStore.getConfig().slUsd).toBe(12);
+    expect(scalpingConfigStore.getConfig().tpUsd).toBe(15);
+    expect(scalpingConfigStore.getConfig().slUsd).toBe(10);
 
     // 3. /scalp off & /scalp on
     await grammy.handleUpdate(makeCmdUpdate(8803, '/scalp off'));
@@ -947,8 +950,8 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
     expect(emittedSignals.length).toBeGreaterThanOrEqual(1);
     const lastSig = emittedSignals[emittedSignals.length - 1];
     expect(lastSig.side).toBe('SELL');
-    expect(lastSig.entry - lastSig.takeProfit1).toBeCloseTo(12, 2);
-    expect(lastSig.stopLoss - lastSig.entry).toBeCloseTo(12, 2);
+    expect(lastSig.entry - lastSig.takeProfit1).toBeCloseTo(15, 2);
+    expect(lastSig.stopLoss - lastSig.entry).toBeCloseTo(10, 2);
 
     // 5. /scalp (live analysis on mock provider)
     await grammy.handleUpdate(makeCmdUpdate(8806, '/scalp'));
@@ -1816,21 +1819,24 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
       riskPercent: 1,
       pointSize: 0.01,
       maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
       nowMs,
     });
 
     expect(res.validation.protections.spreadOk).toBe(true);
-    expect(res.validation.decision).toBe('SELL');
-    expect(res.validation.decisionLabel).toBe('SCALPING SELL');
     expect(res.validation.tpUsd).toBe(12);
     expect(res.validation.slUsd).toBe(12);
-    expect(res.validation.entry).toBe(3707.66);
-    expect(res.validation.takeProfit).toBe(3695.66);
-    expect(res.validation.stopLoss).toBe(3719.66);
-    expect(res.emittedSignal).not.toBeNull();
-    expect(res.validation.reasons.some((r) => r.includes('Setup Sweep Reversal terkonfirmasi'))).toBe(
-      true
-    );
+    // With raised Asian minimum score (80), this score-72 Sweep Reversal is honestly filtered to WAIT
+    expect(res.validation.confidenceScore.total).toBe(72);
+    expect(res.validation.confidenceScore.minRequiredScore).toBe(80);
+    expect(res.validation.decision).toBe('WAIT');
+    expect(res.emittedSignal).toBeNull();
+    expect(
+      res.validation.protections.blockers.some((b) =>
+        b.includes('72/100 belum mencapai ambang minimal 80/100')
+      )
+    ).toBe(true);
 
     store.close();
   });
@@ -2855,9 +2861,16 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
       nowMs: now0845Ms,
     });
 
-    expect(res0845.validation.decision).toBe('SELL');
-    expect(res0845.validation.decisionLabel).toBe('SCALPING SELL');
-    expect(res0845.emittedSignal).not.toBeNull();
+    // With raised Asian minimum score (80), res0805 (81) still passes, while res0845 (79) is honestly filtered to WAIT
+    expect(res0845.validation.confidenceScore.total).toBe(79);
+    expect(res0845.validation.confidenceScore.minRequiredScore).toBe(80);
+    expect(res0845.validation.decision).toBe('WAIT');
+    expect(res0845.emittedSignal).toBeNull();
+    expect(
+      res0845.validation.protections.blockers.some((b) =>
+        b.includes('79/100 belum mencapai ambang minimal 80/100')
+      )
+    ).toBe(true);
     expect(res0845.validation.metrics.nearestSupport).toBe(3628.07);
 
     store.close();
@@ -3205,5 +3218,116 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
     const html = formatScalpingAnalysisMessage(result, true);
     expect(html).toContain('Peta Zona Intraday');
     expect(html).toContain('Buy Zone');
+  });
+
+  it('enforces Anti-Stacking (max 1 OPEN/side within 24h) and 45m post-SL cooldown while honoring raised defaults', async () => {
+    const londonNowMs = Date.parse('2026-12-09T08:32:00Z');
+    const store = new SqliteStateStore(':memory:');
+    const macroStore = new MacroContextStore(undefined, store);
+    macroStore.setFedStance('NEUTRAL');
+    macroStore.setSafeHavenRisk('NORMAL');
+    const validator = new ScalpingValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore,
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      stateStore: store,
+      cooldownMinutes: 10,
+    });
+    const base = buildBullishScalpFixture(londonNowMs);
+    const runBuyCheck = () =>
+      validator.validate({
+        symbol: 'XAUUSD',
+        tick: base.tick,
+        m1Candles: base.m1,
+        m5Candles: base.m5,
+        m15Candles: base.m15,
+        h1Candles: base.h1,
+        h4Candles: base.h4,
+        d1Candles: base.d1,
+        equityUsd: 1000,
+        riskPercent: 1,
+        pointSize: 0.01,
+        maxSpreadPoints: 45,
+        nowMs: londonNowMs,
+      });
+
+    // Baseline passes with new default TP $15 / SL $10 (RRR 1:1.5)
+    const clean = await runBuyCheck();
+    expect(clean.decision).toBe('BUY');
+    expect(clean.tpUsd).toBe(15);
+    expect(clean.slUsd).toBe(10);
+    expect(clean.confidenceScore.minRequiredScore).toBe(75);
+
+    // 1. Stale OPEN BUY (>24h ago) is ignored
+    store.insertSignalHistory({
+      id: 'stale-open-buy',
+      source: 'SCALPING',
+      origin: 'LIVE',
+      symbol: 'XAUUSD',
+      side: 'BUY',
+      entryPrice: 3680,
+      stopLoss: 3670,
+      takeProfit1: 3695,
+      emittedAtMs: londonNowMs - 25 * 60 * 60_000,
+      status: 'OPEN',
+    });
+    expect((await runBuyCheck()).decision).toBe('BUY');
+
+    // 2. Opposite-side OPEN SELL does not block BUY
+    store.insertSignalHistory({
+      id: 'open-sell',
+      source: 'SCALPING',
+      origin: 'LIVE',
+      symbol: 'XAUUSD',
+      side: 'SELL',
+      entryPrice: 3692,
+      stopLoss: 3702,
+      takeProfit1: 3677,
+      emittedAtMs: londonNowMs - 15 * 60_000,
+      status: 'OPEN',
+    });
+    expect((await runBuyCheck()).decision).toBe('BUY');
+
+    // 3. Active same-side OPEN BUY blocks new BUY via Anti-Stacking
+    store.insertSignalHistory({
+      id: 'open-buy',
+      source: 'SCALPING',
+      origin: 'LIVE',
+      symbol: 'XAUUSD',
+      side: 'BUY',
+      entryPrice: 3689,
+      stopLoss: 3679,
+      takeProfit1: 3704,
+      emittedAtMs: londonNowMs - 15 * 60_000,
+      status: 'OPEN',
+    });
+    const stacked = await runBuyCheck();
+    expect(stacked.decision).toBe('WAIT');
+    expect(stacked.protections.blockers[0]).toContain('Anti-Stacking aktif');
+
+    // 4. Recent same-side SL_HIT (<45m ago) triggers post-SL cooldown
+    store.updateSignalHistoryOutcome('open-buy', {
+      status: 'SL_HIT',
+      hitPrice: 3679,
+      hitAtMs: londonNowMs - 20 * 60_000,
+      lastCheckedAtMs: londonNowMs - 20 * 60_000,
+      note: 'Test SL',
+    });
+    const cooled = await runBuyCheck();
+    expect(cooled.decision).toBe('WAIT');
+    expect(cooled.protections.blockers[0]).toContain('Cooldown pasca-SL aktif');
+    expect(cooled.protections.blockers[0]).toContain('25 menit tersisa');
+
+    // 5. After 45m cooldown expires, BUY is allowed again
+    store.updateSignalHistoryOutcome('open-buy', {
+      status: 'SL_HIT',
+      hitPrice: 3679,
+      hitAtMs: londonNowMs - 46 * 60_000,
+      lastCheckedAtMs: londonNowMs - 46 * 60_000,
+      note: 'Test SL expired',
+    });
+    expect((await runBuyCheck()).decision).toBe('BUY');
+
+    store.close();
   });
 });

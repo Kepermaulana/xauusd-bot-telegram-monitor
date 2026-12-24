@@ -19,6 +19,7 @@ import { dispatchPendingPreNewsReminders } from './engine/preNewsPositioning.js'
 import { SessionReminderTracker } from './engine/sessionReminder.js';
 import { ScalpingConfigStore } from './engine/scalpingConfigStore.js';
 import { ScalpingValidator } from './engine/scalpingEngine.js';
+import { SignalReportService } from './engine/signalReport.js';
 import { StrategyModeStore } from './engine/strategyModeStore.js';
 import { TickMicrostructureAnalyzer } from './engine/tickMicrostructureAnalyzer.js';
 import { SignalDispatcher } from './engine/TradeSignal.js';
@@ -103,6 +104,11 @@ async function bootstrap(): Promise<void> {
     feedMonitor,
     tickAnalyzer,
   });
+  const signalReportService = new SignalReportService({
+    stateStore,
+    provider,
+  });
+  signalReportService.backfillFromLogFile();
 
   const bot = new TelegramTradingBot({
     config,
@@ -120,6 +126,7 @@ async function bootstrap(): Promise<void> {
     scalpingConfigStore,
     scalpingValidator,
     sessionReminderTracker,
+    signalReportService,
     stateStore,
   });
 
@@ -133,6 +140,13 @@ async function bootstrap(): Promise<void> {
     symbol: provider.getActiveSymbol?.() ?? config.mt5Symbol,
     spec: provider.getSymbolSpecification?.(),
   });
+  void signalReportService
+    .syncOpenOutcomesFromProvider({ force: true })
+    .catch((err: unknown) => {
+      logger.warn('Sinkronisasi awal outcome laporan gagal', {
+        error: getErrorMessage(err),
+      });
+    });
   await bot.start();
 
   let pollingInFlight = false;
@@ -264,6 +278,26 @@ async function bootstrap(): Promise<void> {
     }
 
     const triggeredAlerts = alertManager.evaluateTick(tick);
+    signalReportService.evaluateOpenSignalsWithTick(tick);
+    const beAlerts = signalReportService.findScalpBreakEvenAlerts(tick);
+    for (const beAlert of beAlerts) {
+      try {
+        await bot.sendScalpBreakEvenReminder(beAlert);
+        signalReportService.markBreakEvenReminded(beAlert.signalId);
+        logger.info('Pengingat Break-Even (SL+) scalping terkirim ke Telegram', {
+          signalId: beAlert.signalId,
+          side: beAlert.side,
+          entry: beAlert.entryPrice,
+          current: beAlert.currentPrice,
+          progressPercent: beAlert.progressPercent,
+        });
+      } catch (err) {
+        logger.warn('Gagal mengirim pengingat Break-Even (SL+) scalping', {
+          signalId: beAlert.signalId,
+          error: getErrorMessage(err),
+        });
+      }
+    }
     for (const item of triggeredAlerts) {
       try {
         await bot.sendTriggeredAlert(item);
@@ -400,8 +434,18 @@ async function bootstrap(): Promise<void> {
           });
         } else {
           try {
+            const emittedAtMs = Date.now();
             await bot.sendScalpingSignal(scalpCheck.validation);
-            scalpingValidator.commitEmittedSignal(scalpCheck.validation, Date.now());
+            scalpingValidator.commitEmittedSignal(scalpCheck.validation, emittedAtMs);
+            signalReportService.recordEmittedSignal({
+              source: 'SCALPING',
+              signal: scalpCheck.emittedSignal,
+              bid: scalpCheck.validation.tick.bid,
+              ask: scalpCheck.validation.tick.ask,
+              spreadPoints: scalpCheck.validation.spreadPoints,
+              score: scalpCheck.validation.confidenceScore.total,
+              emittedAtMs,
+            });
             dispatcher.emitSignal(scalpCheck.emittedSignal);
             logger.info('Sinyal Scalping terkirim ke Telegram', {
               symbol: scalpCheck.emittedSignal.symbol,
@@ -455,7 +499,17 @@ async function bootstrap(): Promise<void> {
       if (autoCheck.emittedSignal) {
         dispatcher.emitSignal(autoCheck.emittedSignal);
         try {
+          const emittedAtMs = Date.now();
           await bot.send3StageDecision(autoCheck.validation);
+          signalReportService.recordEmittedSignal({
+            source: '3_STAGE',
+            signal: autoCheck.emittedSignal,
+            bid: autoCheck.validation.tick.bid,
+            ask: autoCheck.validation.tick.ask,
+            spreadPoints: autoCheck.validation.tick.spreadPoints,
+            score: autoCheck.validation.confluenceScore.total,
+            emittedAtMs,
+          });
           logger.info('Sinyal 3-Tahap terkirim ke Telegram', {
             symbol: autoCheck.emittedSignal.symbol,
             side: autoCheck.emittedSignal.side,
