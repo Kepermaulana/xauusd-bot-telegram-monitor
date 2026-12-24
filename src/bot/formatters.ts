@@ -1,6 +1,6 @@
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
 import { PriceAlert, TriggeredAlert } from '../engine/AlertManager.js';
-import { DecisionValidationResult } from '../engine/decisionValidator.js';
+import type { AutoModeStatus, DecisionValidationResult } from '../engine/decisionValidator.js';
 import {
   CalendarCheckResult,
   EconomicEvent,
@@ -474,7 +474,10 @@ function formatDiagnostic4GatesLines(
   // 4. Risk & Spread
   const stdSpreadPoints = normalizeSpreadToStandardPoints(result.tick.spreadPoints, pointSize);
   const rrrStr = result.risk ? `1:${result.risk.rrr.toFixed(2)}` : 'N/A';
-  const minRrrLabel = result.strategyMode === 'strict' ? 'Min 1:2.0' : 'Min 1:2.0 / 1:1.5';
+  const minRrrLabel =
+    (result.effectiveStrategyMode ?? result.strategyMode) === 'strict'
+      ? 'Min 1:2.0'
+      : 'Min 1:2.0 / 1:1.5';
 
   return [
     '<b>📋 Rapor Diagnostik 4 Syarat:</b>',
@@ -494,20 +497,79 @@ function formatDiagnostic4GatesLines(
   ];
 }
 
-export function formatModeMessage(mode: StrategyMode, updatedAtWib: string): string {
+function formatStrategyModeBadge(mode: StrategyMode): string {
+  if (mode === 'auto') {
+    return '🤖 AUTO';
+  }
+  return mode === 'balanced' ? '⚖️ BALANCED' : '🔒 STRICT';
+}
+
+function formatModeStatusSummaryLine(status: AutoModeStatus): string {
+  if (status.configuredMode !== 'auto') {
+    return `<b>${formatStrategyModeBadge(status.configuredMode)}</b>`;
+  }
+  const effectiveLabel = status.effectiveMode.toUpperCase();
+  const pendingSuffix =
+    status.pendingCandidateMode && status.pendingCandidateCount > 0
+      ? ` (kandidat ${status.pendingCandidateMode.toUpperCase()} ${status.pendingCandidateCount}/${status.requiredConfirmBars} bar M15)`
+      : '';
+  const reasonSuffix = status.lastReason ? ` — ${escapeHtml(status.lastReason)}` : '';
+  return `<b>🤖 AUTO → efektif ${effectiveLabel}</b>${pendingSuffix}${reasonSuffix}`;
+}
+
+export function formatAutoModeTransitionMessage(params: {
+  symbol: string;
+  fromMode: 'strict' | 'balanced';
+  toMode: 'strict' | 'balanced';
+  reason: string;
+  timestampWib: string;
+}): string {
+  const icon = params.toMode === 'balanced' ? '⚖️' : '🔒';
+  return [
+    `${icon} 🤖 <b>AUTO MODE BERUBAH — ${escapeHtml(params.symbol)}</b>`,
+    `<code>[${params.fromMode.toUpperCase()} → ${params.toMode.toUpperCase()} • KONFIRMASI 2 BAR M15]</code>`,
+    '',
+    `• Alasan: ${escapeHtml(params.reason)}`,
+    params.toMode === 'balanced'
+      ? '• Tier 2 Intraday Momentum (Risk 0.5%, Min RRR 1:1.5) &amp; Wait Retest sekarang aktif.'
+      : '• Kembali ke konservatif penuh (hanya Tier 1 Swing saat D1 &amp; H4 searah, RRR &gt;= 1:2).',
+    '',
+    '💡 <i>Pantau &amp; ubah mode kapan saja lewat <code>/scalp</code> atau <code>/scalp mode [strict|balanced|auto]</code>.</i>',
+    `🕒 ${escapeHtml(params.timestampWib)}`,
+  ].join('\n');
+}
+
+export function formatModeMessage(
+  mode: StrategyMode,
+  updatedAtWib: string,
+  modeStatus?: AutoModeStatus
+): string {
   const modeBadge =
-    mode === 'balanced'
-      ? '⚖️ <b>BALANCED (Tier 1 Swing + Tier 2 Intraday Momentum + Wait Retest)</b>'
-      : '🔒 <b>STRICT (Hanya Tier 1 Swing — D1 &amp; H4 Wajib Searah, Min RRR 1:2)</b>';
+    mode === 'auto'
+      ? `🤖 <b>AUTO (Adaptif: efektif ${modeStatus ? modeStatus.effectiveMode.toUpperCase() : 'STRICT'}, konfirmasi 2 bar M15)</b>`
+      : mode === 'balanced'
+        ? '⚖️ <b>BALANCED (Tier 1 Swing + Tier 2 Intraday Momentum + Wait Retest)</b>'
+        : '🔒 <b>STRICT (Hanya Tier 1 Swing — D1 &amp; H4 Wajib Searah, Min RRR 1:2)</b>';
 
   return [
     '<b>⚙️ MODE STRATEGI DECISION ENGINE</b>',
     '',
     `• Mode Aktif: ${modeBadge}`,
+    ...(mode === 'auto' && modeStatus?.lastReason
+      ? [`• Status Regime: ${escapeHtml(modeStatus.lastReason)}`]
+      : []),
+    ...(mode === 'auto' &&
+    modeStatus?.pendingCandidateMode &&
+    modeStatus.pendingCandidateCount > 0
+      ? [
+          `• Transisi Tertunda: kandidat <b>${modeStatus.pendingCandidateMode.toUpperCase()}</b> (${modeStatus.pendingCandidateCount}/${modeStatus.requiredConfirmBars} bar M15)`,
+        ]
+      : []),
     '',
     '<b>Ringkasan Mode:</b>',
-    '• <code>/mode balanced</code> — Aktifkan Tier 1 (1% risk, RRR 1:2), Tier 2 Intraday Momentum (0.5% risk, RRR 1:1.5), &amp; deteksi area Retest 38.2%–61.8%.',
-    '• <code>/mode strict</code> — Konservatif penuh; hanya sinyal Tier 1 jika D1 &amp; H4 searah dan RRR &gt;= 1:2.',
+    '• <code>/scalp mode auto</code> — Adaptif: default STRICT, otomatis pindah BALANCED (risk 0.5%) hanya saat H1 trending + H4/M15 selaras + searah VWAP (hysteresis 2 bar M15).',
+    '• <code>/scalp mode balanced</code> — Aktifkan Tier 1 (1% risk, RRR 1:2), Tier 2 Intraday Momentum (0.5% risk, RRR 1:1.5), &amp; deteksi area Retest 38.2%–61.8%.',
+    '• <code>/scalp mode strict</code> — Konservatif penuh; hanya sinyal Tier 1 jika D1 &amp; H4 searah dan RRR &gt;= 1:2.',
     '',
     `🕒 Diperbarui: ${escapeHtml(updatedAtWib)}`,
   ].join('\n');
@@ -1244,11 +1306,19 @@ export function formatScalpingSignalNotification(
 export function formatScalpingAnalysisMessage(
   result: ScalpingValidationResult,
   scalpAutoEnabled: boolean,
-  feed?: FeedHealthSnapshot
+  feed?: FeedHealthSnapshot,
+  modeStatus?: AutoModeStatus
 ): string {
+  const modeLine = modeStatus
+    ? `• Mode 3-Tahap: ${formatModeStatusSummaryLine(modeStatus)}`
+    : null;
   if (result.decision === 'BUY' || result.decision === 'SELL') {
     const signalHtml = formatScalpingSignalNotification(result, feed);
-    return `${signalHtml}\n• Auto-Scalp Monitor: <b>${scalpAutoEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`;
+    return [
+      signalHtml,
+      `• Auto-Scalp Monitor: <b>${scalpAutoEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`,
+      ...(modeLine ? [modeLine] : []),
+    ].join('\n');
   }
 
   const digits = result.digits;
@@ -1263,13 +1333,14 @@ export function formatScalpingAnalysisMessage(
     `💵 Bid / Ask: <b>${result.tick.bid.toFixed(digits)}</b> / <b>${result.tick.ask.toFixed(digits)}</b> | Spread: <b>${result.spreadPoints} pts</b>`,
     `🎯 <b>Skor Scalping: ${result.confidenceScore.total}/100</b> (Min ${result.confidenceScore.minRequiredScore}/100 | Tren ${result.confidenceScore.trendScore}/30 | Trigger ${result.confidenceScore.triggerScore}/30 | RSI ${result.confidenceScore.momentumScore}/15 | Flow ${result.confidenceScore.structureAndFlowScore}/25)`,
     `• Auto-Scalp Monitor: <b>${autoTag}</b> | Target: <b>TP $${result.tpUsd.toFixed(2)}</b> / <b>SL $${result.slUsd.toFixed(2)}</b> (1:${result.rrr.toFixed(1)})`,
+    ...(modeLine ? [modeLine] : []),
     '',
     '<b>Alasan Tahan Entry (Proteksi Kerugian):</b>',
     ...result.reasons.map((r) => `• ${escapeHtml(r)}`),
     '',
     ...formatScalpingProtectionLines(result),
     '',
-    '💡 <i>Gunakan <code>/scalp set 10 10</code> untuk ubah TP/SL ($) atau <code>/scalp test</code> untuk simulasi sinyal.</i>',
+    '💡 <i>Gunakan <code>/scalp set 10 10</code> untuk ubah TP/SL ($), <code>/scalp mode [strict|balanced|auto]</code> untuk mode, atau <code>/scalp test</code> untuk simulasi.</i>',
     `🕒 ${escapeHtml(result.timestampWib)}`,
   ].join('\n');
 }
@@ -1279,18 +1350,23 @@ export function formatScalpingConfigMessage(params: {
   tpUsd: number;
   slUsd: number;
   updatedAtWib: string;
+  modeStatus?: AutoModeStatus;
 }): string {
   const rrr = params.slUsd > 0 ? roundPrice(params.tpUsd / params.slUsd, 2) : 1;
   return [
     '<b>⚡ PENGATURAN SCALPING XAU/USD</b>',
     '',
     `• Auto-Scalp Monitor: <b>${params.enabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`,
+    ...(params.modeStatus
+      ? [`• Mode 3-Tahap: ${formatModeStatusSummaryLine(params.modeStatus)}`]
+      : []),
     `• Take Profit (TP): <b>$${params.tpUsd.toFixed(2)}</b> pergerakan harga`,
     `• Stop Loss (SL): <b>$${params.slUsd.toFixed(2)}</b> pergerakan harga`,
     `• Risk / Reward: <b>1 : ${rrr.toFixed(1)}</b>`,
     '',
     '<b>Perintah Cepat:</b>',
     '• <code>/scalp</code> — Analisa peluang scalping saat ini',
+    '• <code>/scalp mode [strict|balanced|auto]</code> — Lihat/ubah mode strategi (auto adaptif 2 bar M15)',
     '• <code>/scalp on</code> / <code>/scalp off</code> — Nyalakan / matikan sinyal otomatis',
     '• <code>/scalp set &lt;tp&gt; [sl]</code> — Atur jarak TP &amp; SL ($), misal <code>/scalp set 10 10</code>',
     '• <code>/scalp test [buy|sell]</code> — Kirim simulasi sinyal scalping',

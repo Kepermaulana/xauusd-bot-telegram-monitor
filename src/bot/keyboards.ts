@@ -5,12 +5,24 @@ export function buildWebTerminalKeyboard(mt5WebTerminalUrl: string): InlineKeybo
   return new InlineKeyboard().url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
 }
 
+function getModeButtonLabel(strategyMode: StrategyMode): string {
+  if (strategyMode === 'auto') {
+    return '🤖 Mode: AUTO';
+  }
+  return strategyMode === 'balanced' ? '⚖️ Mode: BALANCED' : '🔒 Mode: STRICT';
+}
+
+export function getNextStrategyMode(current: StrategyMode): StrategyMode {
+  if (current === 'strict') return 'balanced';
+  if (current === 'balanced') return 'auto';
+  return 'strict';
+}
+
 export function buildMainKeyboard(
   strategyMode: StrategyMode,
   mt5WebTerminalUrl: string
 ): InlineKeyboard {
-  const modeLabel =
-    strategyMode === 'balanced' ? '⚖️ Mode: BALANCED' : '🔒 Mode: STRICT';
+  const modeLabel = getModeButtonLabel(strategyMode);
 
   return new InlineKeyboard()
     .text('📊 Analisa', 'cb:analisa')
@@ -67,18 +79,23 @@ export function buildPriceKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
 }
 
 export function buildModeToggleKeyboard(activeMode: StrategyMode): InlineKeyboard {
+  const nextMode = getNextStrategyMode(activeMode);
+  const nextLabel =
+    nextMode === 'auto'
+      ? '🤖 Pindah ke AUTO'
+      : nextMode === 'balanced'
+        ? '⚖️ Pindah ke BALANCED'
+        : '🔒 Pindah ke STRICT';
   return new InlineKeyboard()
     .text('📊 Jalankan /analisa', 'cb:analisa')
-    .text(
-      activeMode === 'balanced' ? '🔒 Pindah ke STRICT' : '⚖️ Pindah ke BALANCED',
-      'cb:mode:toggle'
-    );
+    .text(nextLabel, 'cb:mode:toggle');
 }
 
 export function buildModeSelectKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
     .text('🔒 Set STRICT', 'cb:mode:strict')
-    .text('⚖️ Set BALANCED', 'cb:mode:balanced');
+    .text('⚖️ Set BALANCED', 'cb:mode:balanced')
+    .text('🤖 Set AUTO', 'cb:mode:auto');
 }
 
 export function buildSessionReminderKeyboard(mt5WebTerminalUrl: string): InlineKeyboard {
@@ -98,14 +115,17 @@ export function buildSessionReminderToggleKeyboard(enabled: boolean): InlineKeyb
 
 export function buildScalpingKeyboard(
   mt5WebTerminalUrl: string,
-  scalpAutoEnabled: boolean
+  scalpAutoEnabled: boolean,
+  strategyMode: StrategyMode = 'strict'
 ): InlineKeyboard {
   return new InlineKeyboard()
     .text('🔄 Analisa Scalping', 'cb:scalp')
     .text(scalpAutoEnabled ? '⏸️ Auto-Scalp: ON' : '▶️ Auto-Scalp: OFF', 'cb:scalp:toggle')
     .row()
+    .text(getModeButtonLabel(strategyMode), 'cb:scalp:mode:cycle')
     .text('📈 Chart M5', 'cb:chart:M5')
     .text('📈 Chart M1', 'cb:chart:M1')
+    .row()
     .url('🌐 Buka MT5 Web Terminal', mt5WebTerminalUrl);
 }
 

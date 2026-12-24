@@ -3,7 +3,8 @@ import path from 'node:path';
 import type { SqliteStateStore } from '../storage/SqliteStateStore.js';
 import { formatWibTimestamp } from '../utils/time.js';
 
-export type StrategyMode = 'strict' | 'balanced';
+export type StrategyMode = 'strict' | 'balanced' | 'auto';
+export type EffectiveStrategyMode = 'strict' | 'balanced';
 
 export interface StrategyModeState {
   mode: StrategyMode;
@@ -54,7 +55,9 @@ export class StrategyModeStore {
 
   private sanitize(parsed: Partial<StrategyModeState>): StrategyModeState {
     const mode: StrategyMode =
-      parsed.mode === 'strict' || parsed.mode === 'balanced' ? parsed.mode : 'balanced';
+      parsed.mode === 'strict' || parsed.mode === 'balanced' || parsed.mode === 'auto'
+        ? parsed.mode
+        : 'balanced';
     return {
       mode,
       updatedAtWib:

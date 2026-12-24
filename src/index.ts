@@ -441,7 +441,14 @@ async function bootstrap(): Promise<void> {
         await sendVolatilitySafe(autoCheck.overextendedAlertMessage);
       }
 
-      if (autoCheck.retestAlertMessage && strategyModeStore.getMode() === 'balanced') {
+      if (autoCheck.modeTransitionMessage) {
+        await sendVolatilitySafe(autoCheck.modeTransitionMessage);
+      }
+
+      if (
+        autoCheck.retestAlertMessage &&
+        (autoCheck.validation.effectiveStrategyMode ?? strategyModeStore.getMode()) === 'balanced'
+      ) {
         await sendVolatilitySafe(autoCheck.retestAlertMessage);
       }
 

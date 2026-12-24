@@ -13,6 +13,7 @@
     "pm2:start": "PM2_HOME=$HOME/.pm2-trade pm2 start ecosystem.config.js && PM2_HOME=$HOME/.pm2-trade pm2 save",
     "pm2:stop": "PM2_HOME=$HOME/.pm2-trade pm2 stop xauusd-telegram-monitor",
     "pm2:restart": "PM2_HOME=$HOME/.pm2-trade pm2 restart xauusd-telegram-monitor",
+    "pm2:deploy": "npm run build && npm test && npm run pm2:restart",
     "pm2:status": "PM2_HOME=$HOME/.pm2-trade pm2 list",
     "pm2:logs": "PM2_HOME=$HOME/.pm2-trade pm2 logs xauusd-telegram-monitor",
     "test": "vitest run",

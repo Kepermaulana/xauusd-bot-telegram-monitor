@@ -447,12 +447,12 @@ function detectHtfChannelBounce(params: {
  * Extracts unconfirmed fresh local extremes from the last 2 closed H1 bars
  * (which fractal pivot detection with rightBars=2 cannot see yet).
  */
-function detectRecentUnconfirmedH1Extremes(
-  closedH1: Candle[],
-  referencePrice: number
-): { support: number | null; resistance: number | null } {
+function detectRecentUnconfirmedH1Levels(closedH1: Candle[]): {
+  supports: number[];
+  resistances: number[];
+} {
   if (closedH1.length < 4) {
-    return { support: null, resistance: null };
+    return { supports: [], resistances: [] };
   }
   const supports: number[] = [];
   const resistances: number[] = [];
@@ -464,16 +464,10 @@ function detectRecentUnconfirmedH1Extremes(
     const prev2 = closedH1[i - 2];
     const newerBar = i < closedH1.length - 1 ? closedH1[i + 1] : null;
 
-    if (
-      bar.low < referencePrice &&
-      bar.low < prev1.low &&
-      bar.low <= prev2.low &&
-      (!newerBar || bar.low <= newerBar.low)
-    ) {
+    if (bar.low < prev1.low && bar.low <= prev2.low && (!newerBar || bar.low <= newerBar.low)) {
       supports.push(roundPrice(bar.low, 2));
     }
     if (
-      bar.high > referencePrice &&
       bar.high > prev1.high &&
       bar.high >= prev2.high &&
       (!newerBar || bar.high >= newerBar.high)
@@ -481,6 +475,17 @@ function detectRecentUnconfirmedH1Extremes(
       resistances.push(roundPrice(bar.high, 2));
     }
   }
+
+  return { supports, resistances };
+}
+
+function detectRecentUnconfirmedH1Extremes(
+  closedH1: Candle[],
+  referencePrice: number
+): { support: number | null; resistance: number | null } {
+  const levels = detectRecentUnconfirmedH1Levels(closedH1);
+  const supports = levels.supports.filter((lvl) => lvl < referencePrice);
+  const resistances = levels.resistances.filter((lvl) => lvl > referencePrice);
 
   return {
     support: supports.length > 0 ? Math.max(...supports) : null,
@@ -614,6 +619,8 @@ function evaluateSideCandidate(params: {
   nearestResistance: number | null;
   recentH1Support: number | null;
   recentH1Resistance: number | null;
+  recentH1BreakSupports: number[];
+  recentH1BreakResistances: number[];
   isAtSupport: boolean;
   isAtResistance: boolean;
   h4MajorWallPrice: number | null;
@@ -1035,6 +1042,127 @@ function evaluateSideCandidate(params: {
     bosAligned &&
     (Boolean(patternAligned) || strongImpulseClose);
 
+  const checkAsianRangeBoundaryForBreak =
+    !params.isAsianSession || params.wibHour >= cfg.asianWallMinHourWib;
+  const breakoutCandidateLevels: number[] = isBuy
+    ? [
+        ...params.recentH1BreakResistances,
+        ...params.m5Swings.swingHighs
+          .filter((s) => s.timeMs < m5Last.timeMs)
+          .slice(-3)
+          .map((s) => s.price),
+        ...(params.pdh !== null ? [params.pdh] : []),
+        ...(checkAsianRangeBoundaryForBreak && params.asianHigh !== null
+          ? [params.asianHigh]
+          : []),
+      ]
+    : [
+        ...params.recentH1BreakSupports,
+        ...params.m5Swings.swingLows
+          .filter((s) => s.timeMs < m5Last.timeMs)
+          .slice(-3)
+          .map((s) => s.price),
+        ...(params.pdl !== null ? [params.pdl] : []),
+        ...(checkAsianRangeBoundaryForBreak && params.asianLow !== null
+          ? [params.asianLow]
+          : []),
+      ];
+  const freshBreakLevels = breakoutCandidateLevels.filter((lvl) =>
+    isBuy
+      ? m5Last.close > lvl &&
+        (m5Last.open <= lvl || (params.m5Prev !== null && params.m5Prev.close <= lvl))
+      : m5Last.close < lvl &&
+        (m5Last.open >= lvl || (params.m5Prev !== null && params.m5Prev.close >= lvl))
+  );
+  const breakoutBrokenLevel =
+    freshBreakLevels.length > 0
+      ? isBuy
+        ? Math.max(...freshBreakLevels)
+        : Math.min(...freshBreakLevels)
+      : null;
+
+  const breakoutObstacles: number[] = [];
+  if (isBuy) {
+    if (params.nearestResistance !== null && params.nearestResistance > params.entryPrice) {
+      breakoutObstacles.push(params.nearestResistance);
+    }
+    if (params.recentH1Resistance !== null && params.recentH1Resistance > params.entryPrice) {
+      breakoutObstacles.push(params.recentH1Resistance);
+    }
+    if (params.h4MajorWallPrice !== null && params.h4MajorWallPrice > params.entryPrice) {
+      breakoutObstacles.push(params.h4MajorWallPrice);
+    }
+    if (params.pdh !== null && params.pdh > params.entryPrice) {
+      breakoutObstacles.push(params.pdh);
+    }
+    if (
+      checkAsianRangeBoundaryForBreak &&
+      params.asianHigh !== null &&
+      params.asianHigh > params.entryPrice
+    ) {
+      breakoutObstacles.push(params.asianHigh);
+    }
+    if (h1Ema200 !== null && h1Ema20 !== null && h1Ema20 < h1Ema200 && h1Ema200 > params.entryPrice) {
+      breakoutObstacles.push(h1Ema200);
+    }
+  } else {
+    if (params.nearestSupport !== null && params.nearestSupport < params.entryPrice) {
+      breakoutObstacles.push(params.nearestSupport);
+    }
+    if (params.recentH1Support !== null && params.recentH1Support < params.entryPrice) {
+      breakoutObstacles.push(params.recentH1Support);
+    }
+    if (params.h4MajorWallPrice !== null && params.h4MajorWallPrice < params.entryPrice) {
+      breakoutObstacles.push(params.h4MajorWallPrice);
+    }
+    if (params.pdl !== null && params.pdl < params.entryPrice) {
+      breakoutObstacles.push(params.pdl);
+    }
+    if (
+      checkAsianRangeBoundaryForBreak &&
+      params.asianLow !== null &&
+      params.asianLow < params.entryPrice
+    ) {
+      breakoutObstacles.push(params.asianLow);
+    }
+    if (h1Ema200 !== null && h1Ema20 !== null && h1Ema20 > h1Ema200 && h1Ema200 < params.entryPrice) {
+      breakoutObstacles.push(h1Ema200);
+    }
+  }
+  const nearestBreakoutObstacle =
+    breakoutObstacles.length > 0
+      ? isBuy
+        ? Math.min(...breakoutObstacles)
+        : Math.max(...breakoutObstacles)
+      : null;
+  const breakoutHeadroomUsd =
+    nearestBreakoutObstacle !== null
+      ? roundPrice(
+          isBuy
+            ? nearestBreakoutObstacle - params.entryPrice
+            : params.entryPrice - nearestBreakoutObstacle,
+          2
+        )
+      : null;
+  const minBreakoutHeadroom = roundPrice(
+    params.tpUsd * cfg.breakoutContinuationMinHeadroomTpRatio,
+    2
+  );
+  const isBreakoutContinuation =
+    trendSessionOk &&
+    !isCounterH1 &&
+    h1Aligned &&
+    m15EffectiveAligned &&
+    m5RibbonAligned &&
+    m1Aligned &&
+    vwapTrendAligned &&
+    m5DirectionalColor &&
+    m5BodyEff >= cfg.breakoutContinuationMinBodyEfficiency &&
+    params.m5Atr14 > 0 &&
+    m5Range >= params.m5Atr14 * cfg.breakoutContinuationMinAtrRatio &&
+    breakoutBrokenLevel !== null &&
+    (breakoutHeadroomUsd === null || breakoutHeadroomUsd >= minBreakoutHeadroom);
+
   const m1LiveFade =
     params.m1Surge.lastClose !== null &&
     params.currentFormingM1 !== null &&
@@ -1133,6 +1261,16 @@ function evaluateSideCandidate(params: {
   } else if (isHtfChannelBounce) {
     triggerScore += 10;
     hasChartTrigger = true;
+  } else if (isBreakoutContinuation && breakoutBrokenLevel !== null) {
+    if (!bosAligned && !patternAligned) {
+      triggerScore += 12;
+    } else if (!bosAligned) {
+      triggerScore += 6;
+    }
+    hasChartTrigger = true;
+    reasons.push(
+      `Breakout continuation M5 solid (body ${(m5BodyEff * 100).toFixed(0)}%) menembus level ${breakoutBrokenLevel.toFixed(params.digits)} dengan 4 TF searah & headroom bersih`
+    );
   }
 
   if (params.m1Info.ema9 !== null && params.m1Info.lastClose !== null && params.m1Info.lastOpen !== null) {
@@ -1159,7 +1297,8 @@ function evaluateSideCandidate(params: {
     isRibbonPullback ||
     isHtfChannelBounce ||
     isAlignedTrendBos ||
-    m1SurgeAligned;
+    m1SurgeAligned ||
+    isBreakoutContinuation;
 
   if (!hasChartTrigger) {
     blockers.push(`Belum ada pemicu breakout / pola candle M5 yang valid untuk ${side}`);
@@ -1380,43 +1519,59 @@ function evaluateSideCandidate(params: {
         )
       : null;
 
-  const structuralWallCandidates: number[] = [];
+  const hardStructuralWallCandidates: number[] = [];
   if (isBuy) {
     if (params.nearestResistance !== null && params.nearestResistance > params.entryPrice) {
-      structuralWallCandidates.push(params.nearestResistance);
-    }
-    if (params.recentH1Resistance !== null && params.recentH1Resistance > params.entryPrice) {
-      structuralWallCandidates.push(params.recentH1Resistance);
+      hardStructuralWallCandidates.push(params.nearestResistance);
     }
     if (params.h4MajorWallPrice !== null && params.h4MajorWallPrice > params.entryPrice) {
-      structuralWallCandidates.push(params.h4MajorWallPrice);
+      hardStructuralWallCandidates.push(params.h4MajorWallPrice);
     }
   } else {
     if (params.nearestSupport !== null && params.nearestSupport < params.entryPrice) {
-      structuralWallCandidates.push(params.nearestSupport);
-    }
-    if (params.recentH1Support !== null && params.recentH1Support < params.entryPrice) {
-      structuralWallCandidates.push(params.recentH1Support);
+      hardStructuralWallCandidates.push(params.nearestSupport);
     }
     if (params.h4MajorWallPrice !== null && params.h4MajorWallPrice < params.entryPrice) {
-      structuralWallCandidates.push(params.h4MajorWallPrice);
+      hardStructuralWallCandidates.push(params.h4MajorWallPrice);
     }
   }
-  const nearestStructuralWall =
-    structuralWallCandidates.length > 0
+  const nearestHardStructuralWall =
+    hardStructuralWallCandidates.length > 0
       ? isBuy
-        ? Math.min(...structuralWallCandidates)
-        : Math.max(...structuralWallCandidates)
+        ? Math.min(...hardStructuralWallCandidates)
+        : Math.max(...hardStructuralWallCandidates)
       : null;
-  const structuralWallDist =
-    nearestStructuralWall !== null
+  const hardStructuralWallDist =
+    nearestHardStructuralWall !== null
       ? roundPrice(
           isBuy
-            ? nearestStructuralWall - params.entryPrice
-            : params.entryPrice - nearestStructuralWall,
+            ? nearestHardStructuralWall - params.entryPrice
+            : params.entryPrice - nearestHardStructuralWall,
           2
         )
       : null;
+  const recentH1WallPrice = isBuy
+    ? params.recentH1Resistance !== null && params.recentH1Resistance > params.entryPrice
+      ? params.recentH1Resistance
+      : null
+    : params.recentH1Support !== null && params.recentH1Support < params.entryPrice
+      ? params.recentH1Support
+      : null;
+  const recentH1WallDist =
+    recentH1WallPrice !== null
+      ? roundPrice(
+          isBuy
+            ? recentH1WallPrice - params.entryPrice
+            : params.entryPrice - recentH1WallPrice,
+          2
+        )
+      : null;
+  const isRecentH1SoftEligible =
+    !isCounterH1 &&
+    h1Aligned &&
+    m15EffectiveAligned &&
+    (m5RibbonAligned || m5FastRibbonAligned) &&
+    vwapTrendAligned;
   const dayLevelDist =
     isBuy && params.pdh !== null && params.pdh > params.entryPrice
       ? roundPrice(params.pdh - params.entryPrice, 2)
@@ -1446,6 +1601,11 @@ function evaluateSideCandidate(params: {
       : null;
 
   const minHeadroomRequired = roundPrice(params.tpUsd * cfg.opposingSrBlockRatio, 2);
+  const recentH1MinHeadroom = roundPrice(
+    params.tpUsd *
+      (isRecentH1SoftEligible ? cfg.recentH1SoftWallBlockRatio : cfg.opposingSrBlockRatio),
+    2
+  );
   const dynamicEmaWallPrice =
     checkOpposingEmaWalls &&
     isCounterH1 &&
@@ -1475,10 +1635,16 @@ function evaluateSideCandidate(params: {
     blockers.push(
       `Harga tepat di zona Support H4/H1 (${params.nearestSupport?.toFixed(params.digits) ?? 'N/A'})`
     );
-  } else if (structuralWallDist !== null && structuralWallDist < minHeadroomRequired) {
+  } else if (hardStructuralWallDist !== null && hardStructuralWallDist < minHeadroomRequired) {
     headroomOk = false;
     blockers.push(
-      `Ruang menuju TP (${isBuy ? '+' : '-'}$${params.tpUsd.toFixed(0)}) terhalang ${isBuy ? 'Resistance' : 'Support'} H4/H1 di ${nearestStructuralWall?.toFixed(params.digits) ?? 'N/A'} (ruang $${structuralWallDist.toFixed(2)} < min $${minHeadroomRequired.toFixed(2)})`
+      `Ruang menuju TP (${isBuy ? '+' : '-'}$${params.tpUsd.toFixed(0)}) terhalang ${isBuy ? 'Resistance' : 'Support'} H4/H1 di ${nearestHardStructuralWall?.toFixed(params.digits) ?? 'N/A'} (ruang $${hardStructuralWallDist.toFixed(2)} < min $${minHeadroomRequired.toFixed(2)})`
+    );
+  } else if (recentH1WallDist !== null && recentH1WallDist < recentH1MinHeadroom) {
+    headroomOk = false;
+    const wallTypeLabel = isRecentH1SoftEligible ? 'H1 terbaru [soft wall]' : 'H4/H1';
+    blockers.push(
+      `Ruang menuju TP (${isBuy ? '+' : '-'}$${params.tpUsd.toFixed(0)}) terhalang ${isBuy ? 'Resistance' : 'Support'} ${wallTypeLabel} di ${recentH1WallPrice?.toFixed(params.digits) ?? 'N/A'} (ruang $${recentH1WallDist.toFixed(2)} < min $${recentH1MinHeadroom.toFixed(2)})`
     );
   } else if (dayLevelDist !== null && dayLevelDist < minHeadroomRequired) {
     headroomOk = false;
@@ -1508,6 +1674,11 @@ function evaluateSideCandidate(params: {
     reasons.push(`Ruang chart bersih >= $${params.tpUsd.toFixed(2)} menuju target TP`);
   } else if (headroomUsd >= minHeadroomRequired) {
     structureAndFlowScore += 6;
+  } else if (headroomOk && isRecentH1SoftEligible && headroomUsd >= recentH1MinHeadroom) {
+    structureAndFlowScore += 4;
+    reasons.push(
+      `High/Low H1 terbaru diperlakukan sebagai soft wall (ruang $${headroomUsd.toFixed(2)} >= min $${recentH1MinHeadroom.toFixed(2)}, tren HTF searah)`
+    );
   }
 
   // 4c. Tick Flow & M5 Volume Expansion (max 7)
@@ -1838,6 +2009,7 @@ export function analyzeScalpingSetup(params: {
     m5LastTimeMs: m5Last?.timeMs ?? null,
   });
   const m5Swings = detectSwingPoints(closedM5.slice(-36), 2, 2);
+  const recentH1Levels = detectRecentUnconfirmedH1Levels(closedH1);
   const recentH1Extremes = detectRecentUnconfirmedH1Extremes(closedH1, input.tick.bid);
 
   const sr = detectH4H1SupportResistance({
@@ -2147,6 +2319,8 @@ export function analyzeScalpingSetup(params: {
     nearestResistance: sr.nearestResistance,
     recentH1Support: recentH1Extremes.support,
     recentH1Resistance: recentH1Extremes.resistance,
+    recentH1BreakSupports: recentH1Levels.supports,
+    recentH1BreakResistances: recentH1Levels.resistances,
     isAtSupport: sr.isAtSupport,
     isAtResistance: sr.isAtResistance,
     h4MajorWallPrice: h4OnlySr.nearestResistance,
@@ -2224,6 +2398,8 @@ export function analyzeScalpingSetup(params: {
     nearestResistance: sr.nearestResistance,
     recentH1Support: recentH1Extremes.support,
     recentH1Resistance: recentH1Extremes.resistance,
+    recentH1BreakSupports: recentH1Levels.supports,
+    recentH1BreakResistances: recentH1Levels.resistances,
     isAtSupport: sr.isAtSupport,
     isAtResistance: sr.isAtResistance,
     h4MajorWallPrice: h4OnlySr.nearestSupport,

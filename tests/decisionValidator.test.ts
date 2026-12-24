@@ -10,6 +10,7 @@ import { StrategyModeStore } from '../src/engine/strategyModeStore.js';
 import { DxyProvider } from '../src/providers/dxyProvider.js';
 import { Candle, MarketTick, TIMEFRAME_MS } from '../src/providers/IMarketDataProvider.js';
 import { TickMicrostructureAnalyzer } from '../src/engine/tickMicrostructureAnalyzer.js';
+import { SqliteStateStore } from '../src/storage/SqliteStateStore.js';
 
 function makeSwingWave(
   count: number,
@@ -752,5 +753,149 @@ describe('Stage 3 — News Blackout, Risk RRR >= 1:2 & Full DecisionValidator', 
     expect(at2036Overext.overextension.banner).toContain('OVEREXTENDED');
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('auto mode requires 2 consecutive closed M15 bars to switch between STRICT and BALANCED with persistence', async () => {
+    const store = new SqliteStateStore(':memory:');
+    const modeStore = new StrategyModeStore(undefined, store);
+    modeStore.setMode('auto');
+    const macroStore = new MacroContextStore(undefined, store);
+    const dxyProvider = new DxyProvider({ dataProviderType: 'mock' });
+    const calendarService = new EconomicCalendarService({ injectedEvents: [] });
+
+    const validator = new DecisionValidator({
+      dxyProvider,
+      macroStore,
+      calendarService,
+      strategyModeStore: modeStore,
+      stateStore: store,
+      cooldownMinutes: 30,
+    });
+
+    const t1 = Date.parse('2026-12-24T04:00:01Z'); // 11:00:01 WIB
+    const t2 = t1 + TIMEFRAME_MS.M15; // 11:15:01 WIB
+    const t3 = t2 + TIMEFRAME_MS.M15; // 11:30:01 WIB
+    const t4 = t3 + TIMEFRAME_MS.M15; // 11:45:01 WIB
+
+    const makeFlat = (count: number, price: number, tfMs: number, anchorMs: number): Candle[] => {
+      const base = Math.floor(anchorMs / tfMs) * tfMs - (count - 1) * tfMs;
+      return Array.from({ length: count }, (_, i) => ({
+        timeMs: base + i * tfMs,
+        open: price,
+        high: price + 2,
+        low: price - 2,
+        close: price + (i % 2 === 0 ? 0.5 : -0.5),
+        volume: 500,
+      }));
+    };
+
+    const d1Sideways = makeFlat(60, 3600, TIMEFRAME_MS.D1, t1);
+    const h4Sideways = makeFlat(60, 3600, TIMEFRAME_MS.H4, t1);
+    const h1Up = makeSwingWave(80, 3540, 1.2, TIMEFRAME_MS.H1, 4, t1);
+    const m15Up = makeSwingWave(220, 3560, 0.35, TIMEFRAME_MS.M15, 2, t1);
+    const lastPrice = m15Up[m15Up.length - 1].close;
+    const h1Sideways = makeFlat(80, lastPrice, TIMEFRAME_MS.H1, t1);
+    const m15Sideways = makeFlat(220, lastPrice, TIMEFRAME_MS.M15, t1);
+
+    // Initially effective STRICT while H1 is SIDEWAYS
+    const r0 = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: lastPrice, ask: lastPrice + 0.3, spreadPoints: 30, timestampMs: t1 - TIMEFRAME_MS.M15 },
+      d1Candles: d1Sideways,
+      h4Candles: h4Sideways,
+      h1Candles: h1Sideways,
+      m15Candles: m15Sideways,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      nowMs: t1 - TIMEFRAME_MS.M15,
+    });
+    expect(r0.validation.strategyMode).toBe('auto');
+    expect(r0.validation.effectiveStrategyMode).toBe('strict');
+    expect(r0.modeTransitionMessage).toBeNull();
+
+    // Bar 1 of H1 UPTREND + M15 aligned + above VWAP -> stays STRICT (1/2)
+    const r1 = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: lastPrice + 15, ask: lastPrice + 15.3, spreadPoints: 30, timestampMs: t1 },
+      d1Candles: d1Sideways,
+      h4Candles: h4Sideways,
+      h1Candles: h1Up,
+      m15Candles: m15Up,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      nowMs: t1,
+    });
+    expect(r1.validation.effectiveStrategyMode).toBe('strict');
+    expect(r1.modeTransitionMessage).toBeNull();
+    expect(validator.getAutoModeStatus().pendingCandidateMode).toBe('balanced');
+    expect(validator.getAutoModeStatus().pendingCandidateCount).toBe(1);
+
+    // Bar 2 (consecutive M15) -> switches to BALANCED & emits 1 transition alert
+    const m15Up2 = makeSwingWave(220, 3560, 0.35, TIMEFRAME_MS.M15, 2, t2);
+    const r2 = await validator.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: lastPrice + 16, ask: lastPrice + 16.3, spreadPoints: 30, timestampMs: t2 },
+      d1Candles: d1Sideways,
+      h4Candles: h4Sideways,
+      h1Candles: h1Up,
+      m15Candles: m15Up2,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      nowMs: t2,
+    });
+    expect(r2.validation.effectiveStrategyMode).toBe('balanced');
+    expect(r2.modeTransitionMessage).toContain('STRICT → BALANCED');
+
+    // Persists across DecisionValidator restart
+    const restarted = new DecisionValidator({
+      dxyProvider,
+      macroStore,
+      calendarService,
+      strategyModeStore: modeStore,
+      stateStore: store,
+      cooldownMinutes: 30,
+    });
+    expect(restarted.getAutoModeStatus().effectiveMode).toBe('balanced');
+
+    // Return to SIDEWAYS for 2 bars -> transitions back BALANCED -> STRICT
+    const r3 = await restarted.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: lastPrice, ask: lastPrice + 0.3, spreadPoints: 30, timestampMs: t3 },
+      d1Candles: d1Sideways,
+      h4Candles: h4Sideways,
+      h1Candles: h1Sideways,
+      m15Candles: makeFlat(220, lastPrice, TIMEFRAME_MS.M15, t3),
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      nowMs: t3,
+    });
+    expect(r3.validation.effectiveStrategyMode).toBe('balanced');
+    expect(r3.modeTransitionMessage).toBeNull();
+
+    const r4 = await restarted.evaluateForAutoSignal({
+      symbol: 'XAUUSD',
+      tick: { symbol: 'XAUUSD', bid: lastPrice, ask: lastPrice + 0.3, spreadPoints: 30, timestampMs: t4 },
+      d1Candles: d1Sideways,
+      h4Candles: h4Sideways,
+      h1Candles: h1Sideways,
+      m15Candles: makeFlat(220, lastPrice, TIMEFRAME_MS.M15, t4),
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      nowMs: t4,
+    });
+    expect(r4.validation.effectiveStrategyMode).toBe('strict');
+    expect(r4.modeTransitionMessage).toContain('BALANCED → STRICT');
+
+    store.close();
   });
 });

@@ -1,9 +1,11 @@
 import {
+  formatAutoModeTransitionMessage,
   formatNewsBlackoutAlertMessage,
   formatOverextendedAlertMessage,
   formatWaitRetestAlertMessage,
 } from '../bot/formatters.js';
 import { STRATEGY_CONFIG } from '../config/strategyConfig.js';
+import { calculateEMA, getLatestDefined } from '../indicators/technical.js';
 import {
   evaluateVwapLocation,
   VwapLocationEvaluation,
@@ -46,7 +48,7 @@ import {
   getRequiredScoreForSession,
   SessionEvaluation,
 } from './sessionFilter.js';
-import { StrategyMode, StrategyModeStore } from './strategyModeStore.js';
+import { EffectiveStrategyMode, StrategyMode, StrategyModeStore } from './strategyModeStore.js';
 import { analyzeTechnicalStage, TechnicalAnalysisResult } from './technicalAnalyzer.js';
 import {
   TickDirectionCheck,
@@ -110,6 +112,8 @@ export interface DecisionValidationResult {
   decision: DecisionVerdict;
   decisionLabel: DecisionLabel;
   strategyMode: StrategyMode;
+  effectiveStrategyMode?: EffectiveStrategyMode;
+  autoModeReason?: string | null;
   tier: SetupTier;
   isCounterTrendD1: boolean;
   effectiveRiskPercent: number;
@@ -164,8 +168,20 @@ export interface AutoSignalCheckResult {
   blackoutAlertMessage: string | null;
   retestAlertMessage: string | null;
   overextendedAlertMessage: string | null;
+  modeTransitionMessage?: string | null;
   suppressedReason?: string;
 }
+
+export interface AutoModeStatus {
+  configuredMode: StrategyMode;
+  effectiveMode: EffectiveStrategyMode;
+  pendingCandidateMode: EffectiveStrategyMode | null;
+  pendingCandidateCount: number;
+  requiredConfirmBars: number;
+  lastReason: string | null;
+}
+
+const AUTO_MODE_CONFIRM_BARS = 2;
 
 function computeConfluenceScore(params: {
   evaluatedSide: SignalSide | null;
@@ -412,6 +428,11 @@ interface PersistedSignalGuardState {
   lastNotifiedOverextendedCandleTimeMs: number | null;
   lastNotifiedOverextendedSide: SignalSide | null;
   lastNotifiedOverextendedAtMs: number | null;
+  autoEffectiveMode?: EffectiveStrategyMode;
+  autoCandidateMode?: EffectiveStrategyMode | null;
+  autoCandidateCandleTimeMs?: number | null;
+  autoCandidateCount?: number;
+  autoLastReason?: string | null;
 }
 
 const SIGNAL_GUARD_KEY = 'signal_guard';
@@ -435,6 +456,11 @@ export class DecisionValidator {
   private lastNotifiedOverextendedCandleTimeMs: number | null = null;
   private lastNotifiedOverextendedSide: SignalSide | null = null;
   private lastNotifiedOverextendedAtMs: number | null = null;
+  private autoEffectiveMode: EffectiveStrategyMode = 'strict';
+  private autoCandidateMode: EffectiveStrategyMode | null = null;
+  private autoCandidateCandleTimeMs: number | null = null;
+  private autoCandidateCount = 0;
+  private autoLastReason: string | null = null;
 
   constructor(params: {
     dxyProvider: DxyProvider;
@@ -490,6 +516,23 @@ export class DecisionValidator {
         typeof saved.lastNotifiedOverextendedAtMs === 'number'
           ? saved.lastNotifiedOverextendedAtMs
           : null;
+      this.autoEffectiveMode =
+        saved.autoEffectiveMode === 'balanced' || saved.autoEffectiveMode === 'strict'
+          ? saved.autoEffectiveMode
+          : 'strict';
+      this.autoCandidateMode =
+        saved.autoCandidateMode === 'balanced' || saved.autoCandidateMode === 'strict'
+          ? saved.autoCandidateMode
+          : null;
+      this.autoCandidateCandleTimeMs =
+        typeof saved.autoCandidateCandleTimeMs === 'number'
+          ? saved.autoCandidateCandleTimeMs
+          : null;
+      this.autoCandidateCount =
+        typeof saved.autoCandidateCount === 'number' && saved.autoCandidateCount >= 0
+          ? saved.autoCandidateCount
+          : 0;
+      this.autoLastReason = typeof saved.autoLastReason === 'string' ? saved.autoLastReason : null;
     }
   }
 
@@ -504,11 +547,102 @@ export class DecisionValidator {
       lastNotifiedOverextendedCandleTimeMs: this.lastNotifiedOverextendedCandleTimeMs,
       lastNotifiedOverextendedSide: this.lastNotifiedOverextendedSide,
       lastNotifiedOverextendedAtMs: this.lastNotifiedOverextendedAtMs,
+      autoEffectiveMode: this.autoEffectiveMode,
+      autoCandidateMode: this.autoCandidateMode,
+      autoCandidateCandleTimeMs: this.autoCandidateCandleTimeMs,
+      autoCandidateCount: this.autoCandidateCount,
+      autoLastReason: this.autoLastReason,
     });
   }
 
   public getActiveStrategyMode(): StrategyMode {
     return this.strategyModeStore?.getMode() ?? this.defaultMode;
+  }
+
+  public getAutoModeStatus(): AutoModeStatus {
+    const configuredMode = this.getActiveStrategyMode();
+    return {
+      configuredMode,
+      effectiveMode: configuredMode === 'auto' ? this.autoEffectiveMode : configuredMode,
+      pendingCandidateMode: configuredMode === 'auto' ? this.autoCandidateMode : null,
+      pendingCandidateCount: configuredMode === 'auto' ? this.autoCandidateCount : 0,
+      requiredConfirmBars: AUTO_MODE_CONFIRM_BARS,
+      lastReason: configuredMode === 'auto' ? this.autoLastReason : null,
+    };
+  }
+
+  private evaluateAutoRegime(params: {
+    technical: TechnicalAnalysisResult;
+    m15Candles: Candle[];
+    bidPrice: number;
+    session: SessionEvaluation;
+    calendar: CalendarCheckResult;
+    nowMs: number;
+  }): { targetMode: EffectiveStrategyMode; reason: string } {
+    const { technical, m15Candles, bidPrice, session, calendar, nowMs } = params;
+    if (session.isBlackout) {
+      return { targetMode: 'strict', reason: 'Sesi rollover blackout aktif' };
+    }
+    if (calendar.isBlackout) {
+      return { targetMode: 'strict', reason: 'News blackout aktif' };
+    }
+    if (technical.volatilityRegime.isDeadMarket) {
+      return { targetMode: 'strict', reason: 'Pasar terlalu sepi (dead market)' };
+    }
+
+    const h1Trend = technical.h1Structure.trend;
+    const h1Dir: SignalSide | null =
+      h1Trend === 'UPTREND' ? 'BUY' : h1Trend === 'DOWNTREND' ? 'SELL' : null;
+    if (!h1Dir) {
+      return { targetMode: 'strict', reason: 'H1 masih SIDEWAYS — tahan di STRICT' };
+    }
+
+    const h4AlignedWithH1 = technical.h4Structure.trend === h1Trend;
+    const closedM15 = getClosedCandlesForTimeframe(m15Candles, TIMEFRAME_MS.M15, nowMs);
+    const m15Closes = closedM15.map((c) => c.close);
+    const m15Ema20 =
+      m15Closes.length >= 20 ? getLatestDefined(calculateEMA(m15Closes, 20)) : null;
+    const m15Ema50 =
+      m15Closes.length >= 50 ? getLatestDefined(calculateEMA(m15Closes, 50)) : null;
+    const m15LastClose = m15Closes.length > 0 ? m15Closes[m15Closes.length - 1] : null;
+    const m15EmaAligned =
+      m15LastClose !== null &&
+      m15Ema20 !== null &&
+      m15Ema50 !== null &&
+      (h1Dir === 'BUY'
+        ? m15LastClose > m15Ema20 && m15Ema20 >= m15Ema50
+        : m15LastClose < m15Ema20 && m15Ema20 <= m15Ema50);
+    const m15BosAligned = technical.m15Bos.direction === h1Dir;
+    const m15Aligned = m15BosAligned || m15EmaAligned;
+
+    const vwap = technical.vwapContext.vwap;
+    const vwapAligned =
+      vwap !== null && (h1Dir === 'BUY' ? bidPrice >= vwap : bidPrice <= vwap);
+
+    if (!vwapAligned) {
+      return {
+        targetMode: 'strict',
+        reason: `H1 ${h1Trend} tetapi harga belum searah Intraday VWAP`,
+      };
+    }
+
+    if (!h4AlignedWithH1 && !m15Aligned) {
+      return {
+        targetMode: 'strict',
+        reason: `H1 ${h1Trend} tetapi H4 & M15 belum mengonfirmasi`,
+      };
+    }
+
+    const confirmations: string[] = [`H1 ${h1Trend}`];
+    if (h4AlignedWithH1) confirmations.push(`H4 ${technical.h4Structure.trend}`);
+    if (m15BosAligned) confirmations.push(`BoS M15 ${h1Dir}`);
+    else if (m15EmaAligned) confirmations.push('EMA M15 selaras');
+    confirmations.push(h1Dir === 'BUY' ? 'di atas VWAP' : 'di bawah VWAP');
+
+    return {
+      targetMode: 'balanced',
+      reason: confirmations.join(' + '),
+    };
   }
 
   /**
@@ -550,6 +684,25 @@ export class DecisionValidator {
       nowMs,
       digits,
     });
+
+    const autoRegime =
+      strategyMode === 'auto'
+        ? this.evaluateAutoRegime({
+            technical,
+            m15Candles: input.m15Candles,
+            bidPrice: input.tick.bid,
+            session,
+            calendar,
+            nowMs,
+          })
+        : null;
+    const effectiveStrategyMode: EffectiveStrategyMode =
+      strategyMode === 'auto' ? this.autoEffectiveMode : strategyMode;
+    const autoModeReason = autoRegime?.reason ?? null;
+    const displayModeTag =
+      strategyMode === 'auto'
+        ? `AUTO→${effectiveStrategyMode.toUpperCase()}`
+        : effectiveStrategyMode.toUpperCase();
 
     // Rule 2: Overextension Exhaustion Guard (H1 ATR distance from VWAP & active Session Open)
     const baseOverextension = evaluateOverextensionGuard({
@@ -789,7 +942,7 @@ export class DecisionValidator {
 
     // Tier 2B & Tier 2 Intraday Momentum Check (Balanced Mode when Tier 1 does not trigger in standard window)
     const tier2Side =
-      strategyMode === 'balanced' && !tier1Passed && isStandardWindow
+      effectiveStrategyMode === 'balanced' && !tier1Passed && isStandardWindow
         ? technical.tier2Direction
         : null;
 
@@ -910,7 +1063,7 @@ export class DecisionValidator {
       }
     } else if (
       isStandardWindow &&
-      strategyMode === 'balanced' &&
+      effectiveStrategyMode === 'balanced' &&
       !session.isBlackout &&
       earlyImpulse.triggered &&
       earlyImpulse.side
@@ -947,7 +1100,7 @@ export class DecisionValidator {
       if (earlyRisk.passed) {
         tier = 'TIER_2B_EARLY_IMPULSE';
       }
-    } else if (strategyMode === 'balanced' && tier2Side) {
+    } else if (effectiveStrategyMode === 'balanced' && tier2Side) {
       evaluatedSide = tier2Side;
       isCounterTrendD1 =
         (tier2Side === 'SELL' && technical.d1Structure.trend === 'UPTREND') ||
@@ -1169,7 +1322,7 @@ export class DecisionValidator {
           ? `Pre-News: H4 & H1 searah ${technical.h4Structure.trend} | Fundamental ${fundamental.score >= 0 ? '+' : ''}${fundamental.score}/3`
           : `Pre-News ditahan: H4 (${technical.h4Structure.trend}) & H1 (${technical.h1Structure.trend}) belum searah`;
     } else if (technical.overallStructure === 'STRUCTURE_UNCLEAR') {
-      gate2Detail = `Konflik struktur D1 (${technical.d1Structure.trend}) vs H4 (${technical.h4Structure.trend}) | H1 (${technical.h1Structure.trend}) | Mode ${strategyMode.toUpperCase()}`;
+      gate2Detail = `Konflik struktur D1 (${technical.d1Structure.trend}) vs H4 (${technical.h4Structure.trend}) | H1 (${technical.h1Structure.trend}) | Mode ${displayModeTag}`;
     } else if (tier1FundOpposed) {
       gate2Detail = `D1 & H4 ${technical.overallStructure}, ditolak Fundamental kuat (${fundamental.score}/3)`;
     } else {
@@ -1183,7 +1336,7 @@ export class DecisionValidator {
       detail: gate2Detail,
     };
 
-    const requiredScore = getRequiredScoreForSession(session, strategyMode);
+    const requiredScore = getRequiredScoreForSession(session, effectiveStrategyMode);
     const scoreGateBlocked =
       (tier === 'TIER_1_SWING' || tier === 'TIER_2_INTRADAY') &&
       confluenceScore.total < requiredScore;
@@ -1207,7 +1360,7 @@ export class DecisionValidator {
 
     let gate3RejectDetail =
       scoreGateBlocked
-        ? `Confluence Score ${confluenceScore.total}/100 belum mencapai batas minimum mode ${strategyMode.toUpperCase()} (${requiredScore})`
+        ? `Confluence Score ${confluenceScore.total}/100 belum mencapai batas minimum mode ${displayModeTag} (${requiredScore})`
         : retestPlan
           ? `Momentum ${retestPlan.side} valid, harga terlalu jauh dari S/R — tunggu retest ${retestPlan.zoneLow.toFixed(2)}–${retestPlan.zoneHigh.toFixed(2)}`
           : calendar.isPreNewsPositioning && !preNews.triggered && preNews.rejectReason
@@ -1385,7 +1538,7 @@ export class DecisionValidator {
       evaluatedSide &&
       risk &&
       tier === 'TIER_2B_EARLY_IMPULSE' &&
-      strategyMode === 'balanced' &&
+      effectiveStrategyMode === 'balanced' &&
       earlyImpulse.triggered
     ) {
       decision = evaluatedSide;
@@ -1419,7 +1572,7 @@ export class DecisionValidator {
       evaluatedSide &&
       risk &&
       confluenceScore.total >= requiredScore &&
-      (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && strategyMode === 'balanced'))
+      (tier === 'TIER_1_SWING' || (tier === 'TIER_2_INTRADAY' && effectiveStrategyMode === 'balanced'))
     ) {
         const isStrong = confluenceScore.total >= STRATEGY_CONFIG.confluence.strongScore;
         decision = evaluatedSide;
@@ -1479,7 +1632,7 @@ export class DecisionValidator {
       !session.isBlackout &&
       !technical.volatilityRegime.isDeadMarket &&
       !tickMicrostructure.isSpreadAnomaly &&
-      strategyMode === 'balanced' &&
+      effectiveStrategyMode === 'balanced' &&
       retestPlan
     ) {
       decision = 'WAIT_RETEST';
@@ -1490,6 +1643,8 @@ export class DecisionValidator {
       decision,
       decisionLabel,
       strategyMode,
+      effectiveStrategyMode,
+      autoModeReason,
       tier: signal ? tier : null,
       isCounterTrendD1,
       effectiveRiskPercent,
@@ -1529,10 +1684,55 @@ export class DecisionValidator {
     );
     const latestClosed = closedM15[closedM15.length - 1];
 
-    const validation = await this.validate(input);
-    const triggerCandleTimeMs = validation.signal?.candleTimeMs ?? latestClosed?.timeMs ?? null;
-
+    let validation = await this.validate(input);
     let guardDirty = false;
+    let modeTransitionMessage: string | null = null;
+
+    if (validation.strategyMode === 'auto' && latestClosed) {
+      const evalRegime = this.evaluateAutoRegime({
+        technical: validation.technical,
+        m15Candles: input.m15Candles,
+        bidPrice: input.tick.bid,
+        session: validation.session,
+        calendar: validation.calendar,
+        nowMs,
+      });
+      if (this.autoLastReason !== evalRegime.reason) {
+        this.autoLastReason = evalRegime.reason;
+        guardDirty = true;
+      }
+      if (this.autoCandidateCandleTimeMs !== latestClosed.timeMs) {
+        this.autoCandidateCandleTimeMs = latestClosed.timeMs;
+        guardDirty = true;
+        if (evalRegime.targetMode === this.autoEffectiveMode) {
+          this.autoCandidateMode = null;
+          this.autoCandidateCount = 0;
+        } else {
+          if (this.autoCandidateMode === evalRegime.targetMode) {
+            this.autoCandidateCount += 1;
+          } else {
+            this.autoCandidateMode = evalRegime.targetMode;
+            this.autoCandidateCount = 1;
+          }
+          if (this.autoCandidateCount >= AUTO_MODE_CONFIRM_BARS) {
+            const fromMode = this.autoEffectiveMode;
+            this.autoEffectiveMode = evalRegime.targetMode;
+            this.autoCandidateMode = null;
+            this.autoCandidateCount = 0;
+            modeTransitionMessage = formatAutoModeTransitionMessage({
+              symbol: input.symbol,
+              fromMode,
+              toMode: this.autoEffectiveMode,
+              reason: evalRegime.reason,
+              timestampWib: validation.timestampWib,
+            });
+            validation = await this.validate(input);
+          }
+        }
+      }
+    }
+
+    const triggerCandleTimeMs = validation.signal?.candleTimeMs ?? latestClosed?.timeMs ?? null;
 
     let blackoutAlertMessage: string | null = null;
     if (validation.isNewsBlackout && validation.calendar.activeBlackoutEvents.length > 0) {
@@ -1628,6 +1828,7 @@ export class DecisionValidator {
         blackoutAlertMessage,
         retestAlertMessage,
         overextendedAlertMessage,
+        modeTransitionMessage,
         suppressedReason: !validation.gate1Calendar.passed
           ? validation.gate1Calendar.detail
           : validation.calendar.isPreNewsPositioning && validation.preNews.rejectReason
@@ -1650,6 +1851,7 @@ export class DecisionValidator {
         blackoutAlertMessage,
         retestAlertMessage,
         overextendedAlertMessage,
+        modeTransitionMessage,
         suppressedReason: `Candle ${validation.signal.timeframe} sudah pernah memicu sinyal (dedup)`,
       };
     }
@@ -1667,6 +1869,7 @@ export class DecisionValidator {
         blackoutAlertMessage,
         retestAlertMessage,
         overextendedAlertMessage,
+        modeTransitionMessage,
         suppressedReason: 'Masih dalam cooldown window sinyal',
       };
     }
@@ -1699,6 +1902,7 @@ export class DecisionValidator {
       blackoutAlertMessage,
       retestAlertMessage,
       overextendedAlertMessage,
+      modeTransitionMessage,
     };
   }
 
@@ -1712,6 +1916,11 @@ export class DecisionValidator {
     this.lastNotifiedOverextendedCandleTimeMs = null;
     this.lastNotifiedOverextendedSide = null;
     this.lastNotifiedOverextendedAtMs = null;
+    this.autoEffectiveMode = 'strict';
+    this.autoCandidateMode = null;
+    this.autoCandidateCandleTimeMs = null;
+    this.autoCandidateCount = 0;
+    this.autoLastReason = null;
     this.persistGuardState();
   }
 }

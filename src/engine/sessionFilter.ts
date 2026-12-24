@@ -118,5 +118,5 @@ export function getRequiredScoreForSession(
   session: SessionEvaluation,
   mode: StrategyMode
 ): number {
-  return mode === 'strict' ? session.minStrictScore : session.minBalancedScore;
+  return mode === 'balanced' ? session.minBalancedScore : session.minStrictScore;
 }

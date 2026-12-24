@@ -6,7 +6,7 @@ import {
   formatScalpingAnalysisMessage,
   formatScalpingSignalNotification,
 } from '../src/bot/formatters.js';
-import { TelegramTradingBot } from '../src/bot/TelegramBot.js';
+import { TELEGRAM_BOT_COMMANDS, TelegramTradingBot } from '../src/bot/TelegramBot.js';
 import { QuickChartService } from '../src/chart/QuickChartService.js';
 import { loadConfig } from '../src/config/env.js';
 import { AlertManager } from '../src/engine/AlertManager.js';
@@ -2859,6 +2859,301 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
     expect(res0845.validation.decisionLabel).toBe('SCALPING SELL');
     expect(res0845.emittedSignal).not.toBeNull();
     expect(res0845.validation.metrics.nearestSupport).toBe(3628.07);
+
+    store.close();
+  });
+
+  it('treats unconfirmed recent H1 extreme as soft wall (40% TP) only when HTF+M15+M5+VWAP align, and captures solid 4-TF breakout continuation', async () => {
+    const nowMs = Date.parse('2026-12-24T04:15:02Z'); // 11:15:02 WIB (ASIAN_RANGE, >= 08:00 WIB)
+    const base = buildBullishScalpFixture(nowMs);
+
+    // Prepare M5 ribbon uptrend (EMA9 > EMA21 > EMA50) and a solid Bullish Marubozu freshly breaking H1 high 3690.50
+    const m5 = base.m5.map((c) => ({ ...c }));
+    const lastClosedIdx = m5.length - 2;
+    const prevClosedIdx = m5.length - 3;
+    const h1 = base.h1.map((c) => ({ ...c }));
+    // Make last closed H1 bar a fresh unconfirmed local high at 3690.50 (higher than previous 2 H1 bars)
+    h1[h1.length - 4] = { ...h1[h1.length - 4], high: 3687.5, low: 3683.0, open: 3684.0, close: 3686.5 };
+    h1[h1.length - 3] = { ...h1[h1.length - 3], high: 3689.0, low: 3684.5, open: 3686.5, close: 3688.0 };
+    h1[h1.length - 2] = { ...h1[h1.length - 2], high: 3690.5, low: 3686.0, open: 3688.0, close: 3689.5 };
+    // Shift M5 bars so prevClosed is below 3690.50 and lastClosed is a clean breakout Marubozu closing at 3691.50 (no pullback touch of EMA21)
+    m5[prevClosedIdx] = {
+      ...m5[prevClosedIdx],
+      open: 3688.0,
+      high: 3689.4,
+      low: 3687.8,
+      close: 3689.0,
+    };
+    m5[lastClosedIdx] = {
+      ...m5[lastClosedIdx],
+      open: 3689.0,
+      high: 3691.55,
+      low: 3688.95,
+      close: 3691.5,
+      volume: 800,
+    };
+    m5[m5.length - 1] = {
+      ...m5[m5.length - 1],
+      open: 3691.5,
+      high: 3691.7,
+      low: 3691.3,
+      close: 3691.5,
+    };
+    const m1 = base.m1.map((c) => ({ ...c }));
+    m1[m1.length - 2] = {
+      ...m1[m1.length - 2],
+      open: 3690.0,
+      high: 3691.55,
+      low: 3689.9,
+      close: 3691.5,
+    };
+    const m15 = base.m15.map((c) => ({ ...c }));
+    m15[m15.length - 2] = {
+      ...m15[m15.length - 2],
+      open: 3687.5,
+      high: 3691.6,
+      low: 3687.2,
+      close: 3691.5,
+    };
+
+    const validator = new ScalpingValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore: new MacroContextStore(path.join(os.tmpdir(), `macro-bo-${Date.now()}.json`)),
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      cooldownMinutes: 10,
+    });
+
+    // 1. Solid breakout continuation through 3690.50 with 4-TF alignment & open headroom >= $12 -> BUY
+    const boPass = await validator.validate({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3691.5, ask: 3692.1, spreadPoints: 60, timestampMs: nowMs },
+      m1Candles: m1,
+      m5Candles: m5,
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: base.h4,
+      d1Candles: base.d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs,
+    });
+    expect(boPass.decision).toBe('BUY');
+    expect(boPass.reasons.some((r) => r.includes('Breakout continuation'))).toBe(true);
+
+    // 2. Same breakout but M1 opposing (3 bearish bars closing below EMA9) -> rejected
+    const m1Opposed = m1.map((c, idx) =>
+      idx >= m1.length - 4 && idx < m1.length - 1
+        ? { ...c, open: 3691.5 - (idx - (m1.length - 4)), high: 3691.6, low: 3686.0, close: 3686.5 }
+        : c
+    );
+    const boOpposedM1 = await validator.validate({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3691.5, ask: 3692.1, spreadPoints: 60, timestampMs: nowMs },
+      m1Candles: m1Opposed,
+      m5Candles: m5,
+      m15Candles: m15,
+      h1Candles: h1,
+      h4Candles: base.h4,
+      d1Candles: base.d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs,
+    });
+    expect(boOpposedM1.reasons.some((r) => r.includes('Breakout continuation'))).toBe(false);
+
+    // 3. Soft wall behavior: unconfirmed recent H1 high $5.20 above ask (between 40%=$4.80 and 55%=$6.60)
+    // stays labeled soft wall when blocked (< $4.80) and does NOT trigger H4/H1 blocker at $5.20
+    const h1SoftBlock = h1.map((c) => ({ ...c }));
+    h1SoftBlock[h1SoftBlock.length - 2] = {
+      ...h1SoftBlock[h1SoftBlock.length - 2],
+      high: 3694.0, // ask 3692.1 -> $1.90 < $4.80 soft wall min
+    };
+    const softBlocked = await validator.validate({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3691.5, ask: 3692.1, spreadPoints: 60, timestampMs: nowMs },
+      m1Candles: m1,
+      m5Candles: m5,
+      m15Candles: m15,
+      h1Candles: h1SoftBlock,
+      h4Candles: base.h4,
+      d1Candles: base.d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs,
+    });
+    expect(softBlocked.protections.headroomOk).toBe(false);
+    expect(softBlocked.protections.blockers.some((b) => b.includes('[soft wall]'))).toBe(true);
+
+    const h1SoftPass = h1.map((c) => ({ ...c }));
+    h1SoftPass[h1SoftPass.length - 2] = {
+      ...h1SoftPass[h1SoftPass.length - 2],
+      high: 3697.3, // ask 3692.1 -> $5.20 (>= $4.80 soft wall min, < $6.60 hard wall min)
+    };
+    const softPassed = await validator.validate({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3691.5, ask: 3692.1, spreadPoints: 60, timestampMs: nowMs },
+      m1Candles: m1,
+      m5Candles: m5,
+      m15Candles: m15,
+      h1Candles: h1SoftPass,
+      h4Candles: base.h4,
+      d1Candles: base.d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs,
+    });
+    expect(softPassed.protections.blockers.some((b) => b.includes('3697.30'))).toBe(false);
+    // And breakout continuation itself requires full 100% TP headroom ($12), so it does NOT fire into 3697.30
+    expect(softPassed.reasons.some((r) => r.includes('Breakout continuation'))).toBe(false);
+  });
+
+  it('supports /scalp mode [strict|balanced|auto] and cb:scalp:mode:cycle without adding a new slash command', async () => {
+    // Ensure no new top-level slash command was added
+    const cmdNames = TELEGRAM_BOT_COMMANDS.map((c) => c.command);
+    expect(cmdNames).not.toContain('automode');
+    expect(cmdNames).not.toContain('auto');
+    expect(cmdNames).toContain('scalp');
+
+    const store = new SqliteStateStore(':memory:');
+    const config = loadConfig({
+      BOT_MODE: 'READ_ONLY',
+      DATA_PROVIDER: 'mock',
+      TELEGRAM_BOT_TOKEN: '123456:TEST_TOKEN',
+      ALLOWED_TELEGRAM_CHAT_ID: '999999',
+    });
+    const provider = new MockMarketDataProvider({
+      symbol: 'XAUUSD',
+      pointSize: 0.01,
+      defaultEquityUsd: 1000,
+      initialPrice: 3690.0,
+    });
+    const macroStore = new MacroContextStore(undefined, store);
+    const modeStore = new StrategyModeStore(undefined, store);
+    modeStore.setMode('strict');
+    const scalpingConfigStore = new ScalpingConfigStore({
+      stateStore: store,
+      defaultTpUsd: 12,
+      defaultSlUsd: 12,
+    });
+    const dxyProvider = new DxyProvider({ dataProviderType: 'mock' });
+    const calendarService = new EconomicCalendarService({ injectedEvents: [] });
+    const scalpingValidator = new ScalpingValidator({
+      dxyProvider,
+      macroStore,
+      calendarService,
+      scalpingConfigStore,
+      stateStore: store,
+      cooldownMinutes: 10,
+    });
+    const bot = new TelegramTradingBot({
+      config,
+      provider,
+      chartService: new QuickChartService(),
+      alertManager: new AlertManager(store),
+      dispatcher: new SignalDispatcher(),
+      decisionValidator: new DecisionValidator({
+        dxyProvider,
+        macroStore,
+        calendarService,
+        strategyModeStore: modeStore,
+        stateStore: store,
+        cooldownMinutes: 30,
+      }),
+      dxyProvider,
+      macroStore,
+      calendarService,
+      feedMonitor: new FeedHealthMonitor({
+        providerName: 'mock',
+        symbol: 'XAUUSD',
+        stateStore: store,
+      }),
+      strategyModeStore: modeStore,
+      scalpingConfigStore,
+      scalpingValidator,
+      stateStore: store,
+    });
+
+    const grammy = bot.getGrammyBot();
+    grammy.botInfo = {
+      id: 123456,
+      is_bot: true,
+      first_name: 'TestBot',
+      username: 'test_xau_bot',
+      can_join_groups: false,
+      can_read_all_group_messages: false,
+      supports_inline_queries: false,
+      can_connect_to_business: false,
+      has_main_web_app: false,
+    };
+    const sentMessages: Array<{ method: string; text?: string }> = [];
+    grammy.api.config.use(async (_prev, method, payload) => {
+      const p = payload as { text?: string } | undefined;
+      sentMessages.push({ method, text: p?.text });
+      return { ok: true, result: { message_id: sentMessages.length } } as never;
+    });
+
+    const sendCmd = async (updateId: number, text: string) => {
+      await grammy.handleUpdate({
+        update_id: updateId,
+        message: {
+          message_id: updateId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: 999999, type: 'private' },
+          from: { id: 999999, is_bot: false, first_name: 'User' },
+          text,
+          entities: [{ offset: 0, length: text.split(' ')[0].length, type: 'bot_command' as const }],
+        },
+      } as never);
+    };
+
+    await sendCmd(1, '/scalp mode auto');
+    expect(modeStore.getMode()).toBe('auto');
+    expect(sentMessages[sentMessages.length - 1]?.text).toContain('AUTO');
+
+    await sendCmd(2, '/scalp mode');
+    expect(sentMessages[sentMessages.length - 1]?.text).toContain('efektif STRICT');
+
+    // Cycle callback: auto -> strict -> balanced -> auto
+    const triggerCycle = async (updateId: number) => {
+      await grammy.handleUpdate({
+        update_id: updateId,
+        callback_query: {
+          id: `cb-${updateId}`,
+          from: { id: 999999, is_bot: false, first_name: 'User' },
+          chat_instance: 'ci',
+          data: 'cb:scalp:mode:cycle',
+          message: {
+            message_id: 1,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: 999999, type: 'private' },
+            text: 'menu',
+          },
+        },
+      } as never);
+    };
+
+    await triggerCycle(3);
+    expect(modeStore.getMode()).toBe('strict');
+    await triggerCycle(4);
+    expect(modeStore.getMode()).toBe('balanced');
+    await triggerCycle(5);
+    expect(modeStore.getMode()).toBe('auto');
 
     store.close();
   });

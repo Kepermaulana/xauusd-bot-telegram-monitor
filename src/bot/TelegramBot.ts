@@ -84,6 +84,7 @@ import {
   buildSessionReminderKeyboard,
   buildSessionReminderToggleKeyboard,
   buildWebTerminalKeyboard,
+  getNextStrategyMode,
 } from './keyboards.js';
 import { TelegramRateLimiter } from './telegramRateLimiter.js';
 import { TelegramWebhookServer } from './WebhookServer.js';
@@ -112,9 +113,9 @@ const POLLING_RESTART_MAX_MS = 60_000;
 export const TELEGRAM_BOT_COMMANDS: readonly BotCommand[] = [
   { command: 'start', description: 'Menu interaktif & pintasan MT5 Web' },
   { command: 'analisa', description: 'Analisa 2-Tier + Rapor 4 Syarat & Skor' },
-  { command: 'scalp', description: 'Analisa & Sinyal Scalping (default TP $12 / SL $12)' },
+  { command: 'scalp', description: 'Analisa, Scalping & Mode (strict|balanced|auto)' },
   { command: 'forensic', description: 'Bedah forensik candle (default 20:20-20:40 WIB / 15:20-15:40 MT5)' },
-  { command: 'mode', description: 'Mode strategi: strict | balanced' },
+  { command: 'mode', description: 'Mode strategi: strict | balanced | auto' },
   { command: 'feed', description: 'Status koneksi akun Real FBS, latency & kontrak' },
   { command: 'live', description: 'Live monitor real-time + saran BUY/SELL (on|off)' },
   { command: 'sesi', description: 'Pengingat Sesi London & Overlap NY (on|off|test)' },
@@ -1084,6 +1085,7 @@ export class TelegramTradingBot {
       this.scalpingEnabled = !this.scalpingEnabled;
       this.persistRuntimeState();
       const cfg = this.scalpingConfigStore.getConfig();
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.answerCallbackQuery({
         text: `Auto-Scalp ${this.scalpingEnabled ? 'AKTIF' : 'NONAKTIF'}`,
       });
@@ -1093,30 +1095,63 @@ export class TelegramTradingBot {
           tpUsd: cfg.tpUsd,
           slUsd: cfg.slUsd,
           updatedAtWib: cfg.updatedAtWib,
+          modeStatus,
         }),
         {
           parse_mode: 'HTML',
-          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
+        }
+      );
+    });
+
+    this.bot.callbackQuery('cb:scalp:mode:cycle', async (ctx) => {
+      const current = this.strategyModeStore.getMode();
+      const next = getNextStrategyMode(current);
+      const modeState = this.strategyModeStore.setMode(next);
+      const cfg = this.scalpingConfigStore.getConfig();
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
+      await ctx.answerCallbackQuery({ text: `Mode diubah ke ${next.toUpperCase()}` });
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: cfg.tpUsd,
+          slUsd: cfg.slUsd,
+          updatedAtWib: modeState.updatedAtWib,
+          modeStatus,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
         }
       );
     });
 
     this.bot.callbackQuery('cb:mode:toggle', async (ctx) => {
       const current = this.strategyModeStore.getMode();
-      const next: StrategyMode = current === 'balanced' ? 'strict' : 'balanced';
+      const next = getNextStrategyMode(current);
       const state = this.strategyModeStore.setMode(next);
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.answerCallbackQuery({ text: `Mode diubah ke ${next.toUpperCase()}` });
-      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib, modeStatus), {
         parse_mode: 'HTML',
         reply_markup: buildMainKeyboard(state.mode, this.config.mt5WebTerminalUrl),
       });
     });
 
-    this.bot.callbackQuery(/^cb:mode:(strict|balanced)$/, async (ctx) => {
+    this.bot.callbackQuery(/^cb:mode:(strict|balanced|auto)$/, async (ctx) => {
       const target = ctx.match[1] as StrategyMode;
       const state = this.strategyModeStore.setMode(target);
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.answerCallbackQuery({ text: `Mode aktif: ${target.toUpperCase()}` });
-      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib, modeStatus), {
         parse_mode: 'HTML',
         reply_markup: buildMainKeyboard(state.mode, this.config.mt5WebTerminalUrl),
       });
@@ -1385,9 +1420,10 @@ export class TelegramTradingBot {
 
   private async handleMode(ctx: Context, rawArg: string): Promise<void> {
     const arg = rawArg.toLowerCase();
-    if (arg === 'strict' || arg === 'balanced') {
+    if (arg === 'strict' || arg === 'balanced' || arg === 'auto') {
       const state = this.strategyModeStore.setMode(arg);
-      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
+      await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib, modeStatus), {
         parse_mode: 'HTML',
         reply_markup: buildModeToggleKeyboard(arg),
       });
@@ -1396,14 +1432,15 @@ export class TelegramTradingBot {
 
     if (arg !== '') {
       await ctx.reply(
-        'Format salah. Gunakan: <code>/mode strict</code> atau <code>/mode balanced</code>',
+        'Format salah. Gunakan: <code>/mode strict</code>, <code>/mode balanced</code>, atau <code>/mode auto</code> (juga tersedia di <code>/scalp mode</code>)',
         { parse_mode: 'HTML' }
       );
       return;
     }
 
     const state = this.strategyModeStore.getState();
-    await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib), {
+    const modeStatus = this.decisionValidator.getAutoModeStatus();
+    await ctx.reply(formatModeMessage(state.mode, state.updatedAtWib, modeStatus), {
       parse_mode: 'HTML',
       reply_markup: buildModeSelectKeyboard(),
     });
@@ -1514,20 +1551,80 @@ export class TelegramTradingBot {
       return;
     }
 
-    if (sub === 'on' || sub === 'off') {
-      this.scalpingEnabled = sub === 'on';
-      this.persistRuntimeState();
+    if (sub === 'mode') {
+      const target = tokens[1];
+      if (target === 'strict' || target === 'balanced' || target === 'auto') {
+        const modeState = this.strategyModeStore.setMode(target);
+        const cfg = this.scalpingConfigStore.getConfig();
+        const modeStatus = this.decisionValidator.getAutoModeStatus();
+        await ctx.reply(
+          formatScalpingConfigMessage({
+            enabled: this.scalpingEnabled,
+            tpUsd: cfg.tpUsd,
+            slUsd: cfg.slUsd,
+            updatedAtWib: modeState.updatedAtWib,
+            modeStatus,
+          }),
+          {
+            parse_mode: 'HTML',
+            reply_markup: buildScalpingKeyboard(
+              this.config.mt5WebTerminalUrl,
+              this.scalpingEnabled,
+              modeStatus.configuredMode
+            ),
+          }
+        );
+        return;
+      }
+      if (target !== undefined) {
+        await ctx.reply(
+          'Format salah. Gunakan:\n• <code>/scalp mode strict</code>\n• <code>/scalp mode balanced</code>\n• <code>/scalp mode auto</code>\n• <code>/scalp mode</code>',
+          { parse_mode: 'HTML' }
+        );
+        return;
+      }
       const cfg = this.scalpingConfigStore.getConfig();
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.reply(
         formatScalpingConfigMessage({
           enabled: this.scalpingEnabled,
           tpUsd: cfg.tpUsd,
           slUsd: cfg.slUsd,
           updatedAtWib: cfg.updatedAtWib,
+          modeStatus,
         }),
         {
           parse_mode: 'HTML',
-          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
+        }
+      );
+      return;
+    }
+
+    if (sub === 'on' || sub === 'off') {
+      this.scalpingEnabled = sub === 'on';
+      this.persistRuntimeState();
+      const cfg = this.scalpingConfigStore.getConfig();
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
+      await ctx.reply(
+        formatScalpingConfigMessage({
+          enabled: this.scalpingEnabled,
+          tpUsd: cfg.tpUsd,
+          slUsd: cfg.slUsd,
+          updatedAtWib: cfg.updatedAtWib,
+          modeStatus,
+        }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
         }
       );
       return;
@@ -1535,16 +1632,22 @@ export class TelegramTradingBot {
 
     if (sub === 'reset') {
       const cfg = this.scalpingConfigStore.resetToDefaults();
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.reply(
         formatScalpingConfigMessage({
           enabled: this.scalpingEnabled,
           tpUsd: cfg.tpUsd,
           slUsd: cfg.slUsd,
           updatedAtWib: cfg.updatedAtWib,
+          modeStatus,
         }),
         {
           parse_mode: 'HTML',
-          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
         }
       );
       return;
@@ -1579,16 +1682,22 @@ export class TelegramTradingBot {
         return;
       }
 
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
       await ctx.reply(
         formatScalpingConfigMessage({
           enabled: this.scalpingEnabled,
           tpUsd: updated.tpUsd,
           slUsd: updated.slUsd,
           updatedAtWib: updated.updatedAtWib,
+          modeStatus,
         }),
         {
           parse_mode: 'HTML',
-          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
         }
       );
       return;
@@ -1637,16 +1746,22 @@ export class TelegramTradingBot {
     }
 
     const cfg = this.scalpingConfigStore.getConfig();
+    const modeStatus = this.decisionValidator.getAutoModeStatus();
     await ctx.reply(
       formatScalpingConfigMessage({
         enabled: this.scalpingEnabled,
         tpUsd: cfg.tpUsd,
         slUsd: cfg.slUsd,
         updatedAtWib: cfg.updatedAtWib,
+        modeStatus,
       }),
       {
         parse_mode: 'HTML',
-        reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+        reply_markup: buildScalpingKeyboard(
+          this.config.mt5WebTerminalUrl,
+          this.scalpingEnabled,
+          modeStatus.configuredMode
+        ),
       }
     );
   }
@@ -1673,16 +1788,22 @@ export class TelegramTradingBot {
         maxLot: snap.spec.maxVolume,
         lotStep: snap.spec.volumeStep,
       });
+      const modeStatus = this.decisionValidator.getAutoModeStatus();
 
       await ctx.reply(
         formatScalpingAnalysisMessage(
           result,
           this.scalpingEnabled,
-          this.feedMonitor.getSnapshot()
+          this.feedMonitor.getSnapshot(),
+          modeStatus
         ),
         {
           parse_mode: 'HTML',
-          reply_markup: buildScalpingKeyboard(this.config.mt5WebTerminalUrl, this.scalpingEnabled),
+          reply_markup: buildScalpingKeyboard(
+            this.config.mt5WebTerminalUrl,
+            this.scalpingEnabled,
+            modeStatus.configuredMode
+          ),
         }
       );
     } catch (error) {
