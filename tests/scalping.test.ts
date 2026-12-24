@@ -3157,4 +3157,53 @@ describe('Scalping Feature ($12 TP / $12 SL Advisory & Telegram Integration)', (
 
     store.close();
   });
+
+  it('computes ordered Buy/Sell zones and renders them inside /scalp analysis output', async () => {
+    const nowMs = Date.parse('2026-12-24T05:05:00Z'); // 12:05 WIB
+    const base = buildBullishScalpFixture(nowMs);
+    const validator = new ScalpingValidator({
+      dxyProvider: new DxyProvider({ dataProviderType: 'mock' }),
+      macroStore: new MacroContextStore(path.join(os.tmpdir(), `macro-zone-${Date.now()}.json`)),
+      calendarService: new EconomicCalendarService({ injectedEvents: [] }),
+      cooldownMinutes: 10,
+    });
+
+    const result = await validator.validate({
+      symbol: 'frxXAUUSD',
+      tick: { symbol: 'frxXAUUSD', bid: 3695.0, ask: 3695.6, spreadPoints: 60, timestampMs: nowMs },
+      m1Candles: base.m1,
+      m5Candles: base.m5,
+      m15Candles: base.m15,
+      h1Candles: base.h1,
+      h4Candles: base.h4,
+      d1Candles: base.d1,
+      equityUsd: 1000,
+      riskPercent: 1,
+      pointSize: 0.01,
+      maxSpreadPoints: 80,
+      tpUsd: 12,
+      slUsd: 12,
+      nowMs,
+    });
+
+    expect(result.zones).toBeDefined();
+    if (result.zones?.buyNearZone) {
+      expect(result.zones.buyNearZone.high).toBeLessThanOrEqual(3695.0);
+      expect(result.zones.buyNearZone.low).toBeLessThanOrEqual(result.zones.buyNearZone.high);
+    }
+    if (result.zones?.buyMainZone && result.zones?.buyNearZone) {
+      expect(result.zones.buyMainZone.high).toBeLessThan(result.zones.buyNearZone.low);
+    }
+    if (result.zones?.sellNearZone) {
+      expect(result.zones.sellNearZone.low).toBeGreaterThanOrEqual(3695.0);
+      expect(result.zones.sellNearZone.high).toBeGreaterThanOrEqual(result.zones.sellNearZone.low);
+    }
+    if (result.zones?.sellMajorZone && result.zones?.sellNearZone) {
+      expect(result.zones.sellMajorZone.low).toBeGreaterThan(result.zones.sellNearZone.high);
+    }
+
+    const html = formatScalpingAnalysisMessage(result, true);
+    expect(html).toContain('Peta Zona Intraday');
+    expect(html).toContain('Buy Zone');
+  });
 });

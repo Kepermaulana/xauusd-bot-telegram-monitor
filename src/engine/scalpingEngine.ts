@@ -9,6 +9,7 @@ import {
 import {
   computeIntradayVwapContext,
   evaluateVwapLocation,
+  getServerTradingDayKey,
 } from '../indicators/vwapCalculator.js';
 import { DxyProvider } from '../providers/dxyProvider.js';
 import { isGoldMarketClosedWib } from '../providers/feedHealthMonitor.js';
@@ -100,6 +101,22 @@ export interface ScalpingProtectionSummary {
   blockers: string[];
 }
 
+export interface PriceZoneBand {
+  low: number;
+  high: number;
+  confluence: string[];
+}
+
+export interface ScalpingZonesSnapshot {
+  buyNearZone: PriceZoneBand | null;
+  buyMainZone: PriceZoneBand | null;
+  sellNearZone: PriceZoneBand | null;
+  sellMajorZone: PriceZoneBand | null;
+  invalidationSide: SignalSide | null;
+  invalidationLevel: number | null;
+  invalidationLabel: string | null;
+}
+
 export interface ScalpingValidationResult {
   decision: ScalpingDecision;
   decisionLabel: ScalpingDecisionLabel;
@@ -131,6 +148,7 @@ export interface ScalpingValidationResult {
   overextension: OverextensionGuardResult;
   metrics: ScalpingMetricsSnapshot;
   protections: ScalpingProtectionSummary;
+  zones?: ScalpingZonesSnapshot;
   reasons: string[];
   signal: TradeSignal | null;
   candleTimeMs: number | null;
@@ -1889,6 +1907,298 @@ function evaluateSideCandidate(params: {
   };
 }
 
+interface LabeledZoneLevel {
+  price: number;
+  label: string;
+  priority: number;
+}
+
+function buildZoneBand(params: {
+  anchor: LabeledZoneLevel;
+  pool: LabeledZoneLevel[];
+  maxRadius: number;
+  pad: number;
+  digits: number;
+  side: SignalSide;
+  referencePrice: number;
+}): PriceZoneBand {
+  const { anchor, pool, maxRadius, pad, digits, side, referencePrice } = params;
+  const members = pool.filter((lvl) => Math.abs(lvl.price - anchor.price) <= maxRadius);
+  const prices = members.map((m) => m.price);
+  let low = Math.min(...prices);
+  let high = Math.max(...prices);
+  if (high - low < pad) {
+    low = anchor.price - pad;
+    high = anchor.price + pad;
+  }
+  if (side === 'BUY') {
+    high = Math.min(high, referencePrice);
+    if (low > high) low = high - pad;
+  } else {
+    low = Math.max(low, referencePrice);
+    if (high < low) high = low + pad;
+  }
+
+  const orderedLabels = [...members]
+    .sort((a, b) => b.priority - a.priority || Math.abs(a.price - anchor.price) - Math.abs(b.price - anchor.price))
+    .map((m) => m.label);
+  const uniqueLabels = Array.from(new Set(orderedLabels)).slice(0, 3);
+
+  return {
+    low: roundPrice(low, digits),
+    high: roundPrice(high, digits),
+    confluence: uniqueLabels,
+  };
+}
+
+/**
+ * Builds dynamic intraday BUY pullback zones and SELL supply/resistance zones
+ * using active EMAs, VWAP, PDH/PDL, Fib retracements, and H4/H1 S/R pivots.
+ */
+export function computeScalpingZones(params: {
+  referencePrice: number;
+  digits: number;
+  m5Atr14: number;
+  m15Atr14: number;
+  h1Trend: StructureTrend;
+  closedM5: Candle[];
+  m5Swings: { swingHighs: SwingPoint[]; swingLows: SwingPoint[] };
+  m5Ema9: number | null;
+  m5Ema21: number | null;
+  m5Ema50: number | null;
+  m15Ema20: number | null;
+  m15Ema50: number | null;
+  h1Ema200: number | null;
+  vwap: number | null;
+  pdh: number | null;
+  pdl: number | null;
+  asianHigh: number | null;
+  asianLow: number | null;
+  activeSupports: number[];
+  activeResistances: number[];
+  allSupports: number[];
+  allResistances: number[];
+  nowMs: number;
+}): ScalpingZonesSnapshot {
+  const { referencePrice, digits, m5Atr14, m15Atr14, h1Trend, nowMs } = params;
+  const pad = roundPrice(Math.max(0.5, Math.min(2.5, m5Atr14 * 0.25)), digits);
+
+  // Intraday leg for Fib retracements (current server day or fallback last 48 M5 bars)
+  const dayKey = getServerTradingDayKey(nowMs);
+  const dayBars = params.closedM5.filter((c) => getServerTradingDayKey(c.timeMs) === dayKey);
+  const legBars = dayBars.length >= 8 ? dayBars : params.closedM5.slice(-48);
+  const fibLevels: Array<{ price: number; label: string; kind: 'SUP' | 'RES' }> = [];
+  let fib618: number | null = null;
+  if (legBars.length >= 4) {
+    let lowBar = legBars[0];
+    let highBar = legBars[0];
+    for (const bar of legBars) {
+      if (bar.low < lowBar.low) lowBar = bar;
+      if (bar.high > highBar.high) highBar = bar;
+    }
+    const legRange = highBar.high - lowBar.low;
+    if (legRange >= Math.max(4, m15Atr14)) {
+      if (lowBar.timeMs <= highBar.timeMs) {
+        fib618 = roundPrice(highBar.high - legRange * 0.618, digits);
+        fibLevels.push(
+          { price: roundPrice(highBar.high - legRange * 0.236, digits), label: 'Fib 23.6%', kind: 'SUP' },
+          { price: roundPrice(highBar.high - legRange * 0.382, digits), label: 'Fib 38.2%', kind: 'SUP' },
+          { price: roundPrice(highBar.high - legRange * 0.5, digits), label: 'Fib 50%', kind: 'SUP' },
+          { price: fib618, label: 'Fib 61.8%', kind: 'SUP' }
+        );
+      } else {
+        fib618 = roundPrice(lowBar.low + legRange * 0.618, digits);
+        fibLevels.push(
+          { price: roundPrice(lowBar.low + legRange * 0.236, digits), label: 'Fib 23.6%', kind: 'RES' },
+          { price: roundPrice(lowBar.low + legRange * 0.382, digits), label: 'Fib 38.2%', kind: 'RES' },
+          { price: roundPrice(lowBar.low + legRange * 0.5, digits), label: 'Fib 50%', kind: 'RES' },
+          { price: fib618, label: 'Fib 61.8%', kind: 'RES' }
+        );
+      }
+    }
+  }
+
+  const buyCandidates: LabeledZoneLevel[] = [];
+  const sellCandidates: LabeledZoneLevel[] = [];
+  const pushLevel = (
+    target: 'BUY' | 'SELL' | 'AUTO',
+    price: number | null,
+    label: string,
+    priority: number
+  ) => {
+    if (price === null || !Number.isFinite(price)) return;
+    if ((target === 'BUY' || target === 'AUTO') && price < referencePrice) {
+      buyCandidates.push({ price: roundPrice(price, digits), label, priority });
+    }
+    if ((target === 'SELL' || target === 'AUTO') && price > referencePrice) {
+      sellCandidates.push({ price: roundPrice(price, digits), label, priority });
+    }
+  };
+
+  pushLevel('AUTO', params.m5Ema9, 'EMA9 M5', 3);
+  pushLevel('AUTO', params.m5Ema21, 'EMA21 M5', 4);
+  pushLevel('AUTO', params.m5Ema50, 'EMA50 M5', 4);
+  pushLevel('AUTO', params.m15Ema20, 'EMA20 M15', 5);
+  pushLevel('AUTO', params.m15Ema50, 'EMA50 M15', 5);
+  pushLevel('AUTO', params.h1Ema200, 'EMA200 H1', 6);
+  pushLevel('AUTO', params.vwap, 'VWAP', 6);
+  pushLevel('AUTO', params.pdh, 'PDH', 5);
+  pushLevel('AUTO', params.pdl, 'PDL', 5);
+  pushLevel('BUY', params.asianLow, 'Asian Low', 4);
+  pushLevel('SELL', params.asianHigh, 'Asian High', 4);
+
+  for (const f of fibLevels) {
+    pushLevel(f.kind === 'SUP' ? 'BUY' : 'SELL', f.price, f.label, f.label === 'Fib 50%' ? 5 : 4);
+  }
+  for (const sh of params.m5Swings.swingHighs.slice(-3)) {
+    pushLevel('AUTO', sh.price, 'Swing M5', 2);
+  }
+  for (const sl of params.m5Swings.swingLows.slice(-3)) {
+    pushLevel('AUTO', sl.price, 'Swing M5', 2);
+  }
+  for (const s of params.activeSupports) {
+    pushLevel('BUY', s, 'S/R H4/H1', 6);
+  }
+  for (const r of params.activeResistances) {
+    pushLevel('SELL', r, 'Supply H4/H1', 6);
+  }
+  for (const s of params.allSupports.slice(0, 4)) {
+    pushLevel('BUY', s, 'Pivot H4/H1', 3);
+  }
+  for (const r of params.allResistances.slice(0, 4)) {
+    pushLevel('SELL', r, 'Pivot H4/H1', 3);
+  }
+
+  // BUY zones below reference price
+  const nearFloor = referencePrice - Math.max(8, m15Atr14 * 1.8);
+  const buyNearPool = buyCandidates
+    .filter((c) => c.price >= nearFloor && c.priority >= 2)
+    .sort((a, b) => b.price - a.price);
+  let buyNearZone: PriceZoneBand | null = null;
+  if (buyNearPool.length > 0) {
+    const anchor =
+      buyNearPool.find((c) => c.label === 'EMA21 M5' || c.label === 'Fib 23.6%' || c.label === 'VWAP') ??
+      buyNearPool[0];
+    buyNearZone = buildZoneBand({
+      anchor,
+      pool: buyNearPool,
+      maxRadius: Math.max(3.5, Math.min(6.0, m15Atr14 * 0.9)),
+      pad,
+      digits,
+      side: 'BUY',
+      referencePrice,
+    });
+  }
+
+  const buyMainCeiling = buyNearZone ? buyNearZone.low - 1.0 : referencePrice;
+  const buyMainFloor = referencePrice - Math.max(25, m15Atr14 * 5.0);
+  const buyMainPool = buyCandidates
+    .filter((c) => c.price < buyMainCeiling && c.price >= buyMainFloor && c.priority >= 3)
+    .sort((a, b) => b.priority - a.priority || b.price - a.price);
+  let buyMainZone: PriceZoneBand | null = null;
+  if (buyMainPool.length > 0) {
+    const anchor = buyMainPool[0];
+    buyMainZone = buildZoneBand({
+      anchor,
+      pool: buyMainPool,
+      maxRadius: Math.max(4.5, Math.min(6.5, m15Atr14 * 1.0)),
+      pad,
+      digits,
+      side: 'BUY',
+      referencePrice: Math.min(referencePrice, buyMainCeiling),
+    });
+  } else if (params.activeSupports.length > 0) {
+    const sup = params.activeSupports.find((s) => s < buyMainCeiling) ?? params.activeSupports[0];
+    if (sup < referencePrice) {
+      buyMainZone = buildZoneBand({
+        anchor: { price: sup, label: 'S/R H4/H1', priority: 6 },
+        pool: [{ price: sup, label: 'S/R H4/H1', priority: 6 }],
+        maxRadius: pad,
+        pad,
+        digits,
+        side: 'BUY',
+        referencePrice,
+      });
+    }
+  }
+
+  // SELL zones above reference price
+  const sellNearPool = sellCandidates
+    .filter((c) => c.priority >= 3)
+    .sort((a, b) => a.price - b.price);
+  let sellNearZone: PriceZoneBand | null = null;
+  if (sellNearPool.length > 0) {
+    const anchor = sellNearPool[0];
+    sellNearZone = buildZoneBand({
+      anchor,
+      pool: sellNearPool,
+      maxRadius: Math.max(4.5, Math.min(6.5, m15Atr14 * 1.0)),
+      pad,
+      digits,
+      side: 'SELL',
+      referencePrice,
+    });
+  }
+
+  const sellMajorFloor = sellNearZone ? sellNearZone.high + 2.0 : referencePrice;
+  const sellMajorCandidates = sellCandidates
+    .filter((c) => c.price > sellMajorFloor && c.priority >= 3)
+    .sort((a, b) => a.price - b.price);
+  let sellMajorZone: PriceZoneBand | null = null;
+  if (sellMajorCandidates.length > 0) {
+    const activeAbove = sellMajorCandidates.find((c) => c.label === 'Supply H4/H1');
+    const anchor = activeAbove ?? sellMajorCandidates[0];
+    sellMajorZone = buildZoneBand({
+      anchor,
+      pool: sellMajorCandidates,
+      maxRadius: Math.max(8.0, Math.min(12.0, m15Atr14 * 1.8)),
+      pad,
+      digits,
+      side: 'SELL',
+      referencePrice: Math.max(referencePrice, sellMajorFloor),
+    });
+  }
+
+  let invalidationSide: SignalSide | null = null;
+  let invalidationLevel: number | null = null;
+  let invalidationLabel: string | null = null;
+  if (h1Trend === 'UPTREND') {
+    invalidationSide = 'BUY';
+    if (params.m15Ema50 !== null && params.m15Ema50 < referencePrice) {
+      invalidationLevel = roundPrice(params.m15Ema50, digits);
+      invalidationLabel = 'EMA50 M15';
+    } else if (fib618 !== null && fib618 < referencePrice) {
+      invalidationLevel = fib618;
+      invalidationLabel = 'Fib 61.8%';
+    } else if (params.activeSupports[0] !== undefined) {
+      invalidationLevel = roundPrice(params.activeSupports[0], digits);
+      invalidationLabel = 'S/R H4/H1';
+    }
+  } else if (h1Trend === 'DOWNTREND') {
+    invalidationSide = 'SELL';
+    if (params.m15Ema50 !== null && params.m15Ema50 > referencePrice) {
+      invalidationLevel = roundPrice(params.m15Ema50, digits);
+      invalidationLabel = 'EMA50 M15';
+    } else if (fib618 !== null && fib618 > referencePrice) {
+      invalidationLevel = fib618;
+      invalidationLabel = 'Fib 61.8%';
+    } else if (params.activeResistances[0] !== undefined) {
+      invalidationLevel = roundPrice(params.activeResistances[0], digits);
+      invalidationLabel = 'Supply H4/H1';
+    }
+  }
+
+  return {
+    buyNearZone,
+    buyMainZone,
+    sellNearZone,
+    sellMajorZone,
+    invalidationSide,
+    invalidationLevel,
+    invalidationLabel,
+  };
+}
+
 /**
  * Pure, anti-repainting XAU/USD scalping analyzer.
  * Detects short-term chart momentum / structure setups targeting fixed TP/SL (default $12 / $12).
@@ -2019,6 +2329,14 @@ export function analyzeScalpingSetup(params: {
     atr14: m15Atr14,
     probeCandle: m5Last ?? m15Last,
     excludeBrokenPivots: true,
+  });
+  const srAll = detectH4H1SupportResistance({
+    h4Candles: closedH4,
+    h1Candles: closedH1,
+    referencePrice: input.tick.bid,
+    atr14: m15Atr14,
+    probeCandle: m5Last ?? m15Last,
+    excludeBrokenPivots: false,
   });
   const h4OnlySr = detectH4H1SupportResistance({
     h4Candles: closedH4,
@@ -2479,6 +2797,32 @@ export function analyzeScalpingSetup(params: {
     minRequiredScore,
   };
 
+  const zones = computeScalpingZones({
+    referencePrice: input.tick.bid,
+    digits,
+    m5Atr14,
+    m15Atr14,
+    h1Trend: effectiveH1Trend,
+    closedM5,
+    m5Swings,
+    m5Ema9,
+    m5Ema21,
+    m5Ema50,
+    m15Ema20,
+    m15Ema50,
+    h1Ema200,
+    vwap: vwapContext.vwap,
+    pdh: vwapContext.pdh,
+    pdl: vwapContext.pdl,
+    asianHigh: vwapContext.asianHigh,
+    asianLow: vwapContext.asianLow,
+    activeSupports: sr.supports,
+    activeResistances: sr.resistances,
+    allSupports: srAll.supports,
+    allResistances: srAll.resistances,
+    nowMs,
+  });
+
   if (!passed) {
     return {
       decision: 'WAIT',
@@ -2511,6 +2855,7 @@ export function analyzeScalpingSetup(params: {
       overextension,
       metrics,
       protections,
+      zones,
       reasons: allBlockers.length > 0 ? allBlockers : ['Belum ada peluang scalping dengan probabilitas tinggi'],
       signal: null,
       candleTimeMs: m5Last.timeMs,
@@ -2576,6 +2921,7 @@ export function analyzeScalpingSetup(params: {
     overextension,
     metrics,
     protections,
+    zones,
     reasons: chosen.reasons,
     signal,
     candleTimeMs: m5Last.timeMs,

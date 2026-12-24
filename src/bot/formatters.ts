@@ -1312,12 +1312,43 @@ export function formatScalpingAnalysisMessage(
   const modeLine = modeStatus
     ? `• Mode 3-Tahap: ${formatModeStatusSummaryLine(modeStatus)}`
     : null;
+  const formatZoneLine = (
+    emoji: string,
+    label: string,
+    band: { low: number; high: number; confluence: string[] },
+    digits: number
+  ): string => {
+    const conf = band.confluence.length > 0 ? ` <i>(${escapeHtml(band.confluence.join(', '))})</i>` : '';
+    return `• ${emoji} ${label}: <b>${band.low.toFixed(digits)} – ${band.high.toFixed(digits)}</b>${conf}`;
+  };
+  const zones = result.zones;
+  const zoneLines: string[] = [];
+  if (zones) {
+    const d = result.digits;
+    if (zones.buyNearZone) zoneLines.push(formatZoneLine('🟢', 'Buy Zone Dekat', zones.buyNearZone, d));
+    if (zones.buyMainZone) zoneLines.push(formatZoneLine('🟢', 'Buy Zone Utama', zones.buyMainZone, d));
+    if (zones.sellNearZone) zoneLines.push(formatZoneLine('🔴', 'Sell Zone Dekat', zones.sellNearZone, d));
+    if (zones.sellMajorZone) zoneLines.push(formatZoneLine('🔴', 'Sell Zone Mayor', zones.sellMajorZone, d));
+    if (zones.invalidationSide && zones.invalidationLevel !== null) {
+      const dirText = zones.invalidationSide === 'BUY' ? 'bawah' : 'atas';
+      const labelNote = zones.invalidationLabel ? ` <i>(${escapeHtml(zones.invalidationLabel)})</i>` : '';
+      zoneLines.push(
+        `• ⚠️ Invalidasi ${zones.invalidationSide}: close di ${dirText} <b>${zones.invalidationLevel.toFixed(d)}</b>${labelNote}`
+      );
+    }
+  }
+  const zoneBlock =
+    zoneLines.length > 0
+      ? ['', '<b>📍 Peta Zona Intraday (Referensi /scalp):</b>', ...zoneLines]
+      : [];
+
   if (result.decision === 'BUY' || result.decision === 'SELL') {
     const signalHtml = formatScalpingSignalNotification(result, feed);
     return [
       signalHtml,
       `• Auto-Scalp Monitor: <b>${scalpAutoEnabled ? '🟢 AKTIF' : '⚪ NONAKTIF'}</b>`,
       ...(modeLine ? [modeLine] : []),
+      ...zoneBlock,
     ].join('\n');
   }
 
@@ -1339,6 +1370,7 @@ export function formatScalpingAnalysisMessage(
     ...result.reasons.map((r) => `• ${escapeHtml(r)}`),
     '',
     ...formatScalpingProtectionLines(result),
+    ...zoneBlock,
     '',
     '💡 <i>Gunakan <code>/scalp set 10 10</code> untuk ubah TP/SL ($), <code>/scalp mode [strict|balanced|auto]</code> untuk mode, atau <code>/scalp test</code> untuk simulasi.</i>',
     `🕒 ${escapeHtml(result.timestampWib)}`,
